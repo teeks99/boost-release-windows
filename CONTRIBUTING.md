@@ -66,6 +66,29 @@ directory back by name. The staged output keeps the full id, because the CI
 artifact names and `package` do match on it.
 
 
+### Where the CMake packages look for the headers
+
+b2 stages a `cmake` directory beside the libraries, and writes into every
+`boost_*-config.cmake` in it the way from there to the headers, as a
+relative path. The headers are wherever `--stage-includedir` says, and
+without it b2 takes the root of the Boost source tree. From
+`stage/<config id>/libNN-msvc-X.Y`, outside the tree, that comes out as
+`../../../../src/boost_1_93_0/`, a path that only exists on the build
+machine.
+
+In a release the library directory sits next to `boost/`, so `boostwin
+build` passes `--stage-includedir=stage/<config id>`, the directory the
+library directory is in. b2 then writes `"${_BOOST_CMAKEDIR}/../../"`, just
+as it did when the libraries were staged inside the tree. That is all the
+option does in a stage build: b2 copies no headers there.
+
+The 1.93.0 binaries shipped without this, and nothing on the build machine
+noticed: the stage directory and the merged tree are both four directories
+below the build root, so there the wrong path happened to reach the right
+headers. Anywhere the archives were unpacked, `find_package(Boost)` handed
+out an include directory that did not exist.
+
+
 How a toolset is selected
 -------------------------
 

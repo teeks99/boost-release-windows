@@ -24,6 +24,7 @@ def make_workspace(args):
         "repo": args.repo,
         "beta": args.beta,
         "rc": args.rc,
+        "windows_build": args.windows_build,
     }
     config = config_module.load(args.config_file, overrides=overrides)
     root = Path(args.build_root) if args.build_root else paths.default_build_root(config)
@@ -388,6 +389,9 @@ def build_parser():
                         help="override [release].repo")
     parser.add_argument("--beta", default=None, help="override [release].beta")
     parser.add_argument("--rc", default=None, help="override [release].rc")
+    parser.add_argument("--windows-build", default=None,
+                        help="2 or more to rebuild a published release: "
+                             "adds _win2 (and so on) to the file names")
     commands = parser.add_subparsers(dest="command", required=True)
 
     info = commands.add_parser("info", help="show the resolved configuration")
