@@ -66,6 +66,9 @@ For `boost_1_93_0`:
 The per-configuration zips hold binaries only. They are meant to sit beside the
 matching Boost source release (the same archive this build starts from), which
 is where the headers come from. The `.7z` is the self-contained option.
+For CMake, unpack a zip into the top directory of that release, so that
+`libNN-msvc-X.Y` sits next to `boost/`: `find_package(Boost)` takes the
+headers from the directory the library directory is in.
 
 Two things to pass on to anyone using the **arm64** binaries, both of which
 come from Boost itself rather than from anything here:

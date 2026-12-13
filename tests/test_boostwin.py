@@ -528,6 +528,24 @@ class B2CommandTests(unittest.TestCase):
             self.assertTrue(staged[0].endswith("/" + build_config.lib_dir),
                             staged[0])
 
+    def test_cmake_packages_look_for_the_headers_beside_the_libraries(self):
+        # b2 writes the include directory into every staged
+        # boost_*-config.cmake as the way from <stage-libdir>/cmake to
+        # --stage-includedir.  Left to b2's default, the source tree, that
+        # was ../../../../src/boost_1_93_0/, and the 1.93.0 binaries shipped
+        # it.  In a release the library directory sits next to boost/, so
+        # it has to be ../../ -- what the 1.91 binaries shipped.
+        for build_config, command in self.commands():
+            options = {}
+            for argument in command:
+                name, _, value = argument.partition("=")
+                options[name] = value
+            self.assertIn("--stage-includedir", options, build_config.id)
+            relative = os.path.relpath(options["--stage-includedir"],
+                                       options["--stage-libdir"] + "/cmake")
+            self.assertEqual(Path(relative).as_posix(), "../..",
+                             build_config.id)
+
     def test_arm64_is_built_without_coroutine_and_fiber(self):
         # A shared arm64 build of either fails to link, but a static one has
         # no link step to fail: b2 archives the objects and stages them, and
@@ -874,9 +892,12 @@ class InventoryTests(unittest.TestCase):
                             for problem in result["problems"]))
 
     def test_an_empty_staging_directory_fails(self):
+        # Every library gone; b2's cmake directory, which is not one, stays.
         lib_dir = self.workspace.stage_lib(self.build_config)
         for path in lib_dir.iterdir():
-            path.unlink()
+            if path.is_file():
+                path.unlink()
+        self.assertTrue((lib_dir / "cmake").is_dir())
         result = inventory.check_inventory(self.workspace, self.build_config)
         self.assertFalse(result["ok"])
 
@@ -1351,6 +1372,55 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(any("regex" in problem and "arm64" in problem
                             for problem in problems), problems[:5])
         self.assertFalse(any("coroutine" in problem for problem in problems))
+
+    def _cmake_include_dir(self, config_file):
+        """The directory CMake would make of a config's _BOOST_INCLUDEDIR."""
+        match = re.search(
+            r'get_filename_component\(_BOOST_INCLUDEDIR '
+            r'"\$\{_BOOST_CMAKEDIR\}/([^"]*)" ABSOLUTE\)',
+            config_file.read_text())
+        self.assertIsNotNone(match, config_file)
+        cmake_dir = config_file.parent.parent
+        return (cmake_dir / match.group(1)).resolve()
+
+    def test_merged_cmake_packages_find_the_headers_wherever_unpacked(self):
+        # The 1.93.0 binaries shipped every boost_*-config.cmake saying
+        # ../../../../src/boost_1_93_0/ -- the way from the stage directory
+        # b2 wrote it in to the build machine's source tree -- so
+        # find_package(Boost) handed out an include directory that did not
+        # exist anywhere the archives were unpacked.  Not on the build
+        # machine, though: stage/<id>/libNN-msvc-X.Y/cmake and
+        # src/boost_X_Y_Z/libNN-msvc-X.Y/cmake are both four directories
+        # below the build root, so there the wrong path lands on the right
+        # headers.  Hence moving the tree before asking where it points.
+        # The fixture writes the packages the way b2 would from the command
+        # boostwin really runs, so that command is what is on trial here.
+        lib_dirs = package.merge_into_source(self.workspace,
+                                             self.workspace.stages)
+        unpacked = self.root / "unpacked" / "by" / "a user" / "boost"
+        unpacked.parent.mkdir(parents=True)
+        self.workspace.source.rename(unpacked)
+        configs = sorted(unpacked.glob("lib*-msvc-*/cmake/*/*-config.cmake"))
+        self.assertEqual(len(configs),
+                         len(lib_dirs) * len(fixture.CMAKE_PACKAGES))
+        for config_file in configs:
+            include_dir = self._cmake_include_dir(config_file)
+            self.assertEqual(include_dir, unpacked.resolve(), config_file)
+            self.assertTrue((include_dir / "boost" / "version.hpp").exists())
+
+    def test_the_zip_ships_cmake_packages_relative_to_the_tree(self):
+        package.package(self.workspace, full=False, checksums=False)
+        target = self.workspace.out / \
+            "boost_1_942_1-snapshot-bin-msvc-14.5-64.zip"
+        version = self.config.release.dotted_version
+        with zipfile.ZipFile(target) as archive:
+            text = archive.read(
+                "lib64-msvc-14.5/cmake/boost_headers-{0}/"
+                "boost_headers-config.cmake".format(version)).decode()
+        # Byte for byte what the 1.91 binaries shipped.
+        self.assertIn('get_filename_component(_BOOST_INCLUDEDIR '
+                      '"${_BOOST_CMAKEDIR}/../../" ABSOLUTE)', text)
+        self.assertNotIn("../../../", text)
 
 
 if __name__ == "__main__":

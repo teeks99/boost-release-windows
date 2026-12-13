@@ -9,6 +9,7 @@ from .util import Timer, fail, format_size, log, run, rmtree
 def b2_command(workspace, build_config, jobs=None):
     config = workspace.config
     jobs = jobs or config.build.b2_jobs or multiprocessing.cpu_count()
+    stage_lib = workspace.stage_lib(build_config)
     # Forward slashes throughout: Boost.Build treats a backslash as an escape
     # in some contexts, and it accepts posix separators everywhere.
     command = [
@@ -16,7 +17,13 @@ def b2_command(workspace, build_config, jobs=None):
         "-j{}".format(jobs),
         "--user-config=" + workspace.user_config(build_config).as_posix(),
         "--build-dir=" + workspace.build_dir(build_config).as_posix(),
-        "--stage-libdir=" + workspace.stage_lib(build_config).as_posix(),
+        "--stage-libdir=" + stage_lib.as_posix(),
+        # Where the staged CMake configs look for the headers.  b2's
+        # default, the source tree, gave a path that only exists on the 
+        # build machine.  A release has the library directory next to 
+        # boost/, so name its parent: b2 then writes ../../, and copies 
+        # nothing there.
+        "--stage-includedir=" + stage_lib.parent.as_posix(),
         # b2 names every intermediate directory after the whole property
         # set -- msvc-14.5/release/address-model-64/architecture-arm/
         # link-static/runtime-link-static/threadapi-win32/threading-multi,
