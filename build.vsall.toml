@@ -12,7 +12,7 @@
 
 # --------------------------------------------------------------- release ---
 [release]
-version = "94"
+version = "93"
 minor_version = "0"
 type = "master-snapshot"
 repo = "archives"
@@ -24,7 +24,7 @@ source_extension = "tar.bz2"
 [deps]
 url = "https://boost.teeks99.com/deps/"
 python = "3.14.9"
-zlib = "1.4"
+zlib = "1.3.2"
 bzip2 = "1.0.8"
 sevenzip = "2201"
 
