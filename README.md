@@ -165,6 +165,7 @@ python -m boostwin --release-version 93 --type master-snapshot all
 | `--beta` | `beta` | beta number; `beta-rc` needs it |
 | `--rc` | `rc` | release candidate number; `rc` and `beta-rc` need it |
 | `--repo` | `repo` | where to fetch from: `archives` (the default), `jfrog`, `git` or `local` |
+| `--windows-build` | `windows_build` | `2` or more to [rebuild a published release](#rebuilding-a-published-release); `1`, the first build, is the default |
 
 Each one also has an environment variable — `BOOSTWIN_RELEASE_VERSION`,
 `BOOSTWIN_RELEASE_TYPE`, `BOOSTWIN_RELEASE_BETA`, `BOOSTWIN_RELEASE_RC` and so
@@ -197,6 +198,32 @@ way to check you asked for what you meant:
 ```
 python -m boostwin --release-version 92 --type rc --rc 2 info
 ```
+
+
+### Rebuilding a published release
+
+When the binaries for a release that is already out have to be built again,
+set `windows_build = 2` in `build.toml` (`3` the time after that), or override
+it with `--windows-build 2` or the workflow's `windows_build` input:
+
+```
+python -m boostwin --release-version 93 --type rc --rc 1 --windows-build 2 all
+```
+
+Every published file name then carries `_win2` --
+`boost_1_93_0_win2-bin-msvc-14.3-64.zip`, `boost_1_93_0_win2-bin-msvc-all.7z`,
+the logs and the CI artifact -- so the new files cannot be mistaken for the
+first build's, and can sit beside them.
+
+What is inside does not change. The archives unpack to the same
+`boost_1_93_0/` and `libNN-msvc-X.Y/` directories as before, so a rebuild goes
+straight over the first build and nothing that points into it has to change.
+Inside, only `DEPENDENCY_VERSIONS.txt` says which build it is:
+`Boost 1.93.0 (boost_1_93_0_win2)`.
+
+Set in `build.toml`, it carries over to whatever is built next, so put it back
+to 1 when moving on to the next release -- or raise it only on a branch that
+builds just this release.
 
 
 ### Where it builds
@@ -237,6 +264,7 @@ release. The inputs map onto the `[release]` settings in `build.toml`:
 | `version`, `minor_version` | the Boost version, e.g. 93 and 0 |
 | `type` | `rc`, `beta-rc` or `master-snapshot` ([not `release` or `beta`](#choosing-the-release)) |
 | `beta`, `rc` | the beta and release candidate numbers |
+| `windows_build` | `2` or more to [rebuild a published release](#rebuilding-a-published-release) |
 | `configs` | exact configuration ids, comma separated |
 | `toolsets`, `archs`, `variants` | narrow the matrix by dimension |
 | `package` | assemble the release archives when the builds finish |
@@ -278,7 +306,7 @@ artifact, exactly as the **package** job left them.
 | Input | Effect |
 | --- | --- |
 | `run` | the build run to publish: the URL of its page, or the number at the end of it |
-| `tag` | the tag to release under. Left blank it comes from the release name: `1.93.0`, `1.93.0_b1` or `1.93.0_snapshot` |
+| `tag` | the tag to release under. Left blank it comes from the release name: `1.93.0`, `1.93.0_b1` or `1.93.0_snapshot`, and `1.93.0_win2` for a rebuild |
 | `prerelease` | mark it as a pre-release. Betas and snapshots always are, so this is for a candidate that may not be the final build |
 | `draft` | stop at a draft to check over, rather than publishing it |
 | `allow_incomplete` | publish a run that failed or skipped configurations anyway. It is marked as a pre-release and its notes say why |

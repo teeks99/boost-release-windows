@@ -36,6 +36,10 @@ on:
         description: "Release candidate number (only used by rc types)"
         required: false
         default: ""
+      windows_build:
+        description: "Rebuilding a published release? 2 or more adds _win2 etc. to the file names (blank: the first build)"
+        required: false
+        default: ""
       configs:
         description: "Exact configuration ids, comma separated (rebuild just these)"
         required: false
@@ -72,6 +76,7 @@ env:
   BOOSTWIN_RELEASE_TYPE: ${{ inputs.type }}
   BOOSTWIN_RELEASE_BETA: ${{ inputs.beta }}
   BOOSTWIN_RELEASE_RC: ${{ inputs.rc }}
+  BOOSTWIN_RELEASE_WINDOWS_BUILD: ${{ inputs.windows_build }}
 
 jobs:
   matrix:

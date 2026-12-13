@@ -204,8 +204,14 @@ class Release:
     beta: int
     rc: int
     source_extension: str
+    # 1 for the first build of a release; 2 and up rebuild one that has
+    # already been published.
+    windows_build: int = 1
 
     def __post_init__(self):
+        if self.windows_build < 1:
+            fail("windows_build is {}: 1 is the first build of a release, "
+                 "2 and up a rebuild".format(self.windows_build))
         if self.repo not in repos.REPOS:
             fail("unknown repo {!r}; known: {}".format(
                 self.repo, ", ".join(sorted(repos.REPOS))))
@@ -240,9 +246,21 @@ class Release:
         return self._fields["archive_suffix"]
 
     @property
+    def build_suffix(self):
+        """``_win2`` and up for a rebuild, so its files cannot be mistaken
+        for the first build's; empty for the first build."""
+        if self.windows_build == 1:
+            return ""
+        return "_win{}".format(self.windows_build)
+
+    @property
     def release_name(self):
-        """Name used for every published file, e.g. ``boost_1_93_0-snapshot``."""
-        return self.source_name + self.archive_suffix
+        """Name used for every published file, e.g. ``boost_1_93_0-snapshot``.
+
+        Only the file names: the archives unpack to the same directories
+        whichever build they are, so a rebuild goes straight over the first.
+        """
+        return self.source_name + self.archive_suffix + self.build_suffix
 
     @property
     def dotted_version(self):
@@ -453,6 +471,7 @@ ENVIRONMENT_OVERRIDES = {
     "repo": "BOOSTWIN_RELEASE_REPO",
     "beta": "BOOSTWIN_RELEASE_BETA",
     "rc": "BOOSTWIN_RELEASE_RC",
+    "windows_build": "BOOSTWIN_RELEASE_WINDOWS_BUILD",
 }
 
 
@@ -501,6 +520,7 @@ def load(path=None, overrides=None):
         beta=int(release_table.get("beta", 1)),
         rc=int(release_table.get("rc", 1)),
         source_extension=str(release_table.get("source_extension", "tar.bz2")),
+        windows_build=int(release_table.get("windows_build", 1)),
     )
 
     deps_table = _require(data, "deps", "top level")

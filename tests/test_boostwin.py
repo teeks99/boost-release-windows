@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -32,9 +33,10 @@ def load(**overrides):
 # 1).  Tests about how things are named pin it, so they do not change with
 # what build.toml -- or a BOOSTWIN_RELEASE_* variable in CI -- says is being
 # built.  Its libraries end in -1_942_1: b2 keeps a patch level that is not 0.
+# It is the first build of the release, even in a CI run of a rebuild.
 FAKE_RELEASE = {"version": "942", "minor_version": "1",
                 "type": "master-snapshot", "repo": "archives",
-                "source_extension": "tar.bz2"}
+                "source_extension": "tar.bz2", "windows_build": "1"}
 
 
 def load_fake_release(**overrides):
@@ -160,6 +162,40 @@ class ConfigTests(unittest.TestCase):
         beta = load_fake_release(type="beta-rc", beta="1", rc="1")
         self.assertEqual(beta.release.release_name, "boost_1_942_1_b1")
 
+    def test_a_rebuild_is_named_apart_from_the_first_build(self):
+        first = load_fake_release(type="rc", rc="1")
+        rebuild = load_fake_release(type="rc", rc="1", windows_build="2")
+        self.assertEqual(rebuild.release.release_name, "boost_1_942_1_win2")
+        self.assertEqual(rebuild.full_archive_name,
+                         "boost_1_942_1_win2-bin-msvc-all.7z")
+        # Built from the same source archive, unpacked to the same place.
+        self.assertEqual(rebuild.release.source_url, first.release.source_url)
+        self.assertEqual(rebuild.release.source_name,
+                         first.release.source_name)
+        beta = load_fake_release(type="beta-rc", beta="1", rc="1",
+                                 windows_build="3")
+        self.assertEqual(beta.release.release_name, "boost_1_942_1_b1_win3")
+
+    def test_the_first_build_has_no_build_suffix(self):
+        self.assertEqual(load_fake_release(type="rc", rc="1")
+                         .release.release_name, "boost_1_942_1")
+        with self.assertRaises(SystemExit):
+            load_fake_release(windows_build="0")
+
+    def test_a_rebuild_can_be_asked_for_by_the_environment(self):
+        # Which is how the workflow's windows_build input arrives.  None
+        # leaves it to the environment instead of pinning the first build.
+        with mock.patch.dict(os.environ,
+                             {"BOOSTWIN_RELEASE_WINDOWS_BUILD": "2"}):
+            config = load_fake_release(type="rc", rc="1", windows_build=None)
+            self.assertEqual(config.release.release_name,
+                             "boost_1_942_1_win2")
+        # A dispatch input left blank is the first build.
+        with mock.patch.dict(os.environ,
+                             {"BOOSTWIN_RELEASE_WINDOWS_BUILD": ""}):
+            config = load_fake_release(type="rc", rc="1", windows_build=None)
+            self.assertEqual(config.release.release_name, "boost_1_942_1")
+
     def test_the_full_archive_is_named_all_and_nothing_else(self):
         # It holds every compiler and every architecture, so it says so
         # once.  Listing them would date the name the next time one is
@@ -210,7 +246,9 @@ class ConfigTests(unittest.TestCase):
                 "BOOSTWIN_RELEASE_VERSION": "942",
                 "BOOSTWIN_RELEASE_MINOR_VERSION": "1",
                 "BOOSTWIN_RELEASE_TYPE": "release",
-                "BOOSTWIN_RELEASE_REPO": "archives"}):
+                "BOOSTWIN_RELEASE_REPO": "archives",
+                # Blank, as it is unless a CI run is a rebuild.
+                "BOOSTWIN_RELEASE_WINDOWS_BUILD": ""}):
             self.assertEqual(load().release.release_name, "boost_1_942_1")
             # An explicit flag still wins over the environment.
             self.assertEqual(load(version="943").release.release_name,
@@ -1175,6 +1213,44 @@ class PackageTests(unittest.TestCase):
             entries = archive.namelist()
         for tag in ("-mt-x64-", "-mt-gd-x64-", "-mt-s-x64-", "-mt-sgd-x64-"):
             self.assertTrue(any(tag in name for name in entries), tag)
+
+    def test_a_rebuild_renames_the_files_but_not_what_is_inside(self):
+        # The archives unpack to the same directories as the first build's,
+        # so a rebuild goes straight over it, and nothing that points into
+        # the tree -- a BOOST_ROOT, a CMake Boost_DIR -- has to change.
+        config = load_fake_release(type="rc", rc="1", windows_build="2")
+        trial = [c for c in config.matrix()
+                 if c.toolset.name == "14.3" and c.arch.key == "64"]
+        root = self.root / "rebuild"
+        fixture.write(root, config, trial)
+        workspace = paths.Workspace(root, config).ensure_layout()
+        package.package(workspace)
+        out = workspace.out
+        names = {path.name for path in out.iterdir()}
+        for name in ("boost_1_942_1_win2-bin-msvc-14.3-64.zip",
+                     "boost_1_942_1_win2-bin-msvc-partial-14.3-64.7z",
+                     "boost_1_942_1_win2-64bitlog.txt"):
+            self.assertIn(name, names)
+
+        with zipfile.ZipFile(
+                out / "boost_1_942_1_win2-bin-msvc-14.3-64.zip") as archive:
+            tops = {name.split("/")[0] for name in archive.namelist()}
+        self.assertEqual(tops, {"lib64-msvc-14.3"})
+
+        listing = subprocess.run(
+            [workspace.sevenzip, "l", "-slt",
+             str(out / "boost_1_942_1_win2-bin-msvc-partial-14.3-64.7z")],
+            capture_output=True, text=True, check=True).stdout
+        entries = listing.split("----------", 1)[1]
+        tops = {re.split(r"[\\/]", line[len("Path = "):])[0]
+                for line in entries.splitlines()
+                if line.startswith("Path = ")}
+        self.assertEqual(tops, {"boost_1_942_1"})
+
+        # The one thing inside that says which build it is.
+        text = (out / "DEPENDENCY_VERSIONS.txt").read_text()
+        self.assertTrue(text.startswith("Boost 1.942.1 (boost_1_942_1_win2)"),
+                        text.splitlines()[0])
 
     def test_packaging_produces_the_expected_artifacts(self):
         package.package(self.workspace)

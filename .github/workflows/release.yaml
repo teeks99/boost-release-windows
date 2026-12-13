@@ -111,14 +111,17 @@ jobs:
 
           # The same names stage_release.py gives these releases' directories:
           # boost_1_93_0 is 1.93.0, boost_1_93_0_b1 is 1.93.0_b1 and
-          # boost_1_93_0-snapshot is 1.93.0_snapshot.  Anything else, like the
+          # boost_1_93_0-snapshot is 1.93.0_snapshot.  A rebuild keeps its
+          # _winN: boost_1_93_0_win2 is 1.93.0_win2.  Anything else, like the
           # plain "boost" of a build from git, has to be given a tag by hand.
           tag=""
           title="$release_name"
           prerelease=true
-          if [[ "$release_name" =~ ^boost_([0-9]+)_([0-9]+)_([0-9]+)(_b([0-9]+)|-snapshot)?$ ]]; then
+          windows_build=""
+          if [[ "$release_name" =~ ^boost_([0-9]+)_([0-9]+)_([0-9]+)(_b([0-9]+)|-snapshot)?(_win([0-9]+))?$ ]]; then
             version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
             beta="${BASH_REMATCH[5]}"
+            windows_build="${BASH_REMATCH[7]}"
             case "${BASH_REMATCH[4]}" in
               "")
                 tag="$version"
@@ -134,6 +137,10 @@ jobs:
                 title="Boost $version beta $beta"
                 ;;
             esac
+            if [ -n "$windows_build" ]; then
+              tag="${tag}_win$windows_build"
+              title="$title (build $windows_build)"
+            fi
           fi
           tag="${TAG_INPUT:-$tag}"
           [ -n "$tag" ] \
@@ -162,6 +169,7 @@ jobs:
             echo "RELEASE_TITLE=$title"
             echo "PRERELEASE=$prerelease"
             echo "INCOMPLETE=$incomplete"
+            echo "WINDOWS_BUILD=$windows_build"
           } >>"$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
@@ -208,6 +216,10 @@ jobs:
           {
             if [ "$INCOMPLETE" = true ]; then
               echo "> **This build is incomplete.** Not every configuration was built and passed its smoke tests: see \`result_matrix.txt\`."
+              echo
+            fi
+            if [ -n "$WINDOWS_BUILD" ]; then
+              echo "> **A rebuild.** These binaries replace the ones first published for this release of Boost. Their file names carry \`_win$WINDOWS_BUILD\`, but they unpack to the same directories as before."
               echo
             fi
             cat <<EOF

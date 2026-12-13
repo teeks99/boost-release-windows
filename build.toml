@@ -18,6 +18,10 @@ repo = "archives"
 beta = 1
 rc = 1
 source_extension = "tar.bz2"
+# 1 for the first build of a release.  2 or more rebuilds one that is already
+# published, and adds _win2 (and so on) to its file names.  Set it back to 1
+# when moving on to the next release.
+windows_build = 1
 
 # ------------------------------------------------------------------ deps ---
 # Pre-built dependencies, hosted because they are not available upstream in a
