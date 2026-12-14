@@ -176,7 +176,9 @@ link_combos = [
 # ----------------------------------------------------------------- smoke ---
 # `compile` and `python` build through the checked-in Visual Studio project
 # for each toolset, under smoke/vs/msvc-<toolset>/ -- see boostwin/vsproj.py
-# and boostwin/smoke.py.
+# and boostwin/smoke.py.  `boostwin verify` runs them again against the
+# release archives, unpacked, together with the CMake projects under
+# smoke/cmake/ -- see boostwin/verify.py.
 [smoke]
 enabled = true
 # Build a Boost.Python extension module and import it.  Only attempted where

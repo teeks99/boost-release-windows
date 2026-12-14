@@ -17,7 +17,8 @@ from pathlib import Path
 from unittest import mock
 
 from boostwin import config as config_module
-from boostwin import cli, inventory, msvc, package, paths, smoke, vsproj
+from boostwin import (audit, cli, cmake_smoke, inventory, msvc, package,
+                      paths, smoke, verify, vsproj)
 
 from . import fixture
 
@@ -1497,6 +1498,504 @@ class PackageTests(unittest.TestCase):
         self.assertIn('get_filename_component(_BOOST_INCLUDEDIR '
                       '"${_BOOST_CMAKEDIR}/../../" ABSOLUTE)', text)
         self.assertNotIn("../../../", text)
+
+
+# What release.yaml looks for in result_matrix.txt before it refuses a build.
+RELEASE_REFUSES = re.compile(r" (FAIL|\?) ")
+
+
+def without_stage_includedir(command):
+    """b2's command as it was for the 1.93.0 binaries, which shipped broken."""
+    return [argument for argument in command
+            if not argument.startswith("--stage-includedir=")]
+
+
+class AuditTests(unittest.TestCase):
+    """package's checks on the archives it has just written."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = load_fake_release()
+        self.root = Path(self.tmp.name)
+        self.trial = [c for c in self.config.matrix()
+                      if c.toolset.name == "14.3" and c.arch.key == "64"]
+
+    def workspace(self, root=None, configs=None):
+        root = root or self.root / "build"
+        fixture.write(root, self.config, configs or self.trial)
+        return paths.Workspace(root, self.config).ensure_layout()
+
+    def quietly(self, function, *args, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return function(*args, **kwargs)
+
+    def zip_path(self, workspace):
+        return workspace.out / package.zip_name(self.config, "lib64-msvc-14.3")
+
+    def test_every_archive_package_writes_is_checked_and_passes(self):
+        workspace = self.workspace(configs=self.config.matrix())
+        checked = self.quietly(package.package, workspace)
+        names = {result["archive"] for result in checked}
+        # Nine zips, and the .7z wherever there is a 7-Zip to make it.
+        self.assertEqual(len(names), 10 if workspace.sevenzip else 9)
+        if workspace.sevenzip:
+            self.assertIn(self.config.full_archive_name, names)
+        for result in checked:
+            self.assertTrue(result["ok"], result)
+            self.assertGreater(result["files"], 0)
+        text = (workspace.out / "result_matrix.txt").read_text()
+        self.assertIn(self.config.full_archive_name, text)
+        self.assertFalse(RELEASE_REFUSES.search(text), text)
+
+    def test_the_1_93_0_cmake_packages_fail_the_check(self):
+        # The regression this exists for: packages written from the stage
+        # directory pointing at the build machine's source tree, which
+        # nothing on the build machine could see.
+        real = cli.build_module.b2_command
+        with mock.patch.object(fixture.build, "b2_command",
+                               lambda *a, **k: without_stage_includedir(
+                                   real(*a, **k))):
+            workspace = self.workspace()
+        checked = self.quietly(package.package, workspace)
+        self.assertTrue(checked)
+        for result in checked:
+            self.assertFalse(result["ok"], result["archive"])
+            self.assertTrue(any("_BOOST_INCLUDEDIR" in problem and
+                                "outside the archive" in problem
+                                for problem in result["problems"]),
+                            result["problems"][:3])
+        text = (workspace.out / "result_matrix.txt").read_text()
+        refused = [line for line in text.splitlines()
+                   if RELEASE_REFUSES.search(line)
+                   and line.startswith(self.config.release.release_name)]
+        self.assertEqual(len(refused), len(checked), text)
+        self.assertIn("outside the archive", text)
+
+    def test_the_package_command_fails_when_an_archive_does(self):
+        real = cli.build_module.b2_command
+        with mock.patch.object(fixture.build, "b2_command",
+                               lambda *a, **k: without_stage_includedir(
+                                   real(*a, **k))):
+            workspace = self.workspace()
+        code, _output = run_cli("--build-root", str(workspace.root),
+                                "--release-version", "942",
+                                "--minor-version", "1", "--type",
+                                "master-snapshot", "--windows-build", "1",
+                                "package", "--no-fetch")
+        self.assertEqual(code, 1)
+        # ...having still written everything, to be looked at.
+        self.assertTrue(self.zip_path(workspace).exists())
+        self.assertTrue((workspace.out / "SHA256SUMS").exists())
+
+    def test_a_file_missing_from_a_zip_is_caught(self):
+        workspace = self.workspace()
+        self.quietly(package.package, workspace, full=False, checksums=False)
+        original = self.zip_path(workspace)
+        shortened = workspace.out / "shortened.zip"
+        with zipfile.ZipFile(original) as source, \
+                zipfile.ZipFile(shortened, "w") as target:
+            dropped = None
+            for info in source.infolist():
+                if dropped is None and info.filename.endswith(".dll"):
+                    dropped = info.filename
+                    continue
+                target.writestr(info, source.read(info))
+        result = audit.check_archive(
+            shortened, workspace.source / "lib64-msvc-14.3")
+        self.assertFalse(result["ok"])
+        self.assertIn("{} is missing".format(dropped), result["problems"])
+
+    def test_a_file_that_changed_after_zipping_is_caught(self):
+        workspace = self.workspace()
+        self.quietly(package.package, workspace, full=False, checksums=False)
+        lib_dir = workspace.source / "lib64-msvc-14.3"
+        same_size, longer = sorted(lib_dir.glob("*.lib"))[:2]
+        same_size.write_text("y" * len(same_size.read_text()))
+        longer.write_text(longer.read_text() + "more")
+        result = audit.check_archive(self.zip_path(workspace), lib_dir)
+        self.assertFalse(result["ok"])
+        problems = "\n".join(result["problems"])
+        self.assertIn(same_size.name + " does not have the contents", problems)
+        self.assertIn(longer.name + " is", problems)
+        self.assertIn("bytes in the archive", problems)
+
+    def test_the_7z_is_listed_and_unpacked(self):
+        workspace = self.workspace()
+        if not workspace.sevenzip:
+            self.skipTest("no 7-Zip on this machine")
+        checked = self.quietly(package.package, workspace, per_config=False,
+                               checksums=False)
+        self.assertEqual(len(checked), 1)
+        self.assertTrue(checked[0]["ok"], checked[0]["problems"])
+        self.assertTrue(checked[0]["archive"].endswith(".7z"))
+        # Every file in the tree, headers and all.
+        self.assertEqual(checked[0]["files"],
+                         len(audit.tree_files(workspace.source)))
+
+    def test_a_windows_7z_listing_is_read(self):
+        # 7-Zip on Windows separates directories with backslashes, flags a
+        # directory with D among its attributes and gives no CRC for an
+        # empty file.
+        listing = "\n".join([
+            "Listing archive: x.7z", "", "--", "Path = x.7z", "Type = 7z", "",
+            "----------",
+            "Path = boost_1_93_0\\lib64-msvc-14.3", "Size = 0",
+            "Attributes = D", "CRC = ", "",
+            "Path = boost_1_93_0\\boost\\empty.hpp", "Size = 0",
+            "Attributes = A", "CRC = ", "",
+            "Path = boost_1_93_0\\boost\\version.hpp", "Size = 31",
+            "Attributes = RA", "CRC = 3610A686", "",
+        ])
+        self.assertEqual(audit.parse_sevenzip_listing(listing), {
+            "boost_1_93_0/boost/empty.hpp": (0, None),
+            "boost_1_93_0/boost/version.hpp": (31, 0x3610A686),
+        })
+
+    def test_a_package_with_an_absolute_directory_is_caught(self):
+        names = {"lib64-msvc-14.3/cmake/boost_x-1.93.0/boost_x-config.cmake"}
+        text = 'set(_BOOST_INCLUDEDIR "D:/boostwin/src/boost_1_93_0")\n'
+        problems = audit.cmake_problems(names, lambda name: text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("a path on the build machine", problems[0])
+
+    def test_a_package_set_some_other_way_is_reported_not_skipped(self):
+        names = {"lib64-msvc-14.3/cmake/boost_x-1.93.0/boost_x-config.cmake"}
+        text = 'set(_BOOST_LIBDIR "${SOMEWHERE}/lib")\n'
+        problems = audit.cmake_problems(names, lambda name: text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("does not understand", problems[0])
+
+    def test_a_package_naming_a_library_the_archive_lacks_is_caught(self):
+        names = {"lib64-msvc-14.3/cmake/boost_x-1.93.0/"
+                 "libboost_x-variant-vc143-mt-x64-1_93-static.cmake",
+                 "lib64-msvc-14.3/libboost_x-vc143-mt-x64-1_93.lib"}
+        text = ('IMPORTED_LOCATION_RELEASE '
+                '"${_BOOST_LIBDIR}/libboost_x-vc143-mt-gd-x64-1_93.lib"\n')
+        problems = audit.cmake_problems(names, lambda name: text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("libboost_x-vc143-mt-gd-x64-1_93.lib", problems[0])
+
+    def test_the_7z_needs_the_headers_where_the_packages_look(self):
+        names = {"boost_1_93_0/lib64-msvc-14.3/cmake/boost_x-1.93.0/"
+                 "boost_x-config.cmake"}
+        text = ('get_filename_component(_BOOST_INCLUDEDIR '
+                '"${_BOOST_CMAKEDIR}/../../" ABSOLUTE)\n')
+        problems = audit.cmake_problems(names, lambda name: text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("boost/version.hpp", problems[0])
+        names.add("boost_1_93_0/boost/version.hpp")
+        self.assertEqual(audit.cmake_problems(names, lambda name: text), [])
+
+    def test_stage_paths_in_the_packages_are_not_a_conflict(self):
+        # Every configuration writes its own stage directory into its copy
+        # of each boost_*-config.cmake; that is the expected difference.
+        workspace = self.workspace()
+        stage_dirs = package.find_stage_dirs(workspace.stages)
+        self.assertEqual(audit.merge_conflicts(stage_dirs), {})
+
+    def test_packages_that_disagree_are_a_conflict(self):
+        workspace = self.workspace()
+        stage_dirs = package.find_stage_dirs(workspace.stages)
+        config_file = next((stage_dirs[2] / "cmake").glob(
+            "boost_headers-*/boost_headers-config.cmake"))
+        config_file.write_text(config_file.read_text().replace(
+            "${_BOOST_CMAKEDIR}/../../", "${_BOOST_CMAKEDIR}/../../../"))
+        conflicts = audit.merge_conflicts(stage_dirs)
+        self.assertEqual(list(conflicts), ["lib64-msvc-14.3"])
+        self.assertIn("boost_headers-config.cmake", conflicts["lib64-msvc-14.3"][0])
+        # ...and they fail the archive that carries them.
+        checked = self.quietly(package.package, workspace, full=False,
+                               checksums=False)
+        self.assertFalse(checked[0]["ok"])
+
+    def test_a_library_staged_by_two_configurations_is_not_a_conflict(self):
+        # Every shared build stages Boost's static-only libraries, which the
+        # matching static build stages too; built twice, they differ in
+        # timestamps.
+        workspace = self.workspace()
+        stage_dirs = package.find_stage_dirs(workspace.stages)
+        name = "libboost_exception-{}.lib".format(fixture.file_tag(
+            self.config, self.trial[3]))
+        copies = [d / name for d in stage_dirs if (d / name).exists()]
+        self.assertEqual(len(copies), 2, name)
+        copies[0].write_bytes(b"built at one time")
+        copies[1].write_bytes(b"built at another!")
+        self.assertEqual(audit.merge_conflicts(stage_dirs), {})
+
+
+def source_release(workspace):
+    """Put a source release where `fetch` would, as a tar.bz2 like the real one."""
+    import tarfile
+    release = workspace.config.release
+    archive = workspace.downloads / release.source_file
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    top = Path(workspace.root) / "source-release" / release.source_archive_output
+    (top / "boost").mkdir(parents=True)
+    (top / "boost" / "version.hpp").write_text("#define BOOST_VERSION 0\n")
+    (top / "Jamroot").write_text("# stub\n")
+    with tarfile.open(archive, "w:bz2") as tar:
+        tar.add(top, arcname=top.name)
+    return archive
+
+
+class VerifyTests(unittest.TestCase):
+    """`boostwin verify`: the archives, unpacked the way a user unpacks them."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = load_fake_release()
+        self.trial = [c for c in self.config.matrix()
+                      if c.toolset.name == "14.3" and c.arch.key == "64"]
+        root = Path(self.tmp.name) / "build"
+        fixture.write(root, self.config, self.trial)
+        self.workspace = paths.Workspace(root, self.config).ensure_layout()
+        with contextlib.redirect_stdout(io.StringIO()):
+            package.package(self.workspace, full=False, checksums=False)
+        source_release(self.workspace)
+
+    def unpack(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return verify.unpack(self.workspace, self.trial[0],
+                                 self.workspace.out)
+
+    def test_one_job_per_zip_on_the_runner_with_its_compiler(self):
+        config = load()
+        jobs = verify.jobs(config.matrix())
+        self.assertEqual(len(jobs), 9)
+        by_name = {job["name"]: job for job in jobs}
+        self.assertEqual(by_name["msvc-14.5-arm64"]["runner"],
+                         "windows-11-vs2026-arm")
+        self.assertEqual(by_name["msvc-14.1-32"]["runner"], "windows-2022")
+        for job in jobs:
+            ids = job["ids"].split(",")
+            self.assertEqual(len(ids), 6, job)
+            self.assertTrue(all(i.startswith(job["name"] + "-") for i in ids))
+
+    def test_a_partial_build_verifies_only_what_was_built(self):
+        config = load()
+        jobs = verify.jobs([c for c in config.matrix()
+                            if c.variant == "release" and c.arch.key == "64"])
+        self.assertEqual(len(jobs), 4)
+        for job in jobs:
+            self.assertEqual(len(job["ids"].split(",")), 3)
+
+    def test_the_matrix_tells_ci_which_verify_jobs_to_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github_output"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                code, _text = run_cli("matrix", "--github", "--toolset", "14.5")
+            values = dict(line.split("=", 1)
+                          for line in output.read_text().splitlines())
+        self.assertEqual(code, 0)
+        jobs = json.loads(values["verify"])
+        self.assertEqual(sorted(job["name"] for job in jobs),
+                         ["msvc-14.5-32", "msvc-14.5-64", "msvc-14.5-arm64"])
+
+    def test_ids_may_be_given_as_one_comma_separated_list(self):
+        code, output = run_cli(
+            "matrix", "--id",
+            "msvc-14.3-64-debug-shared-shared,msvc-14.3-64-release-shared-shared")
+        self.assertEqual(code, 0)
+        self.assertIn("2 configurations", output)
+
+    def test_the_zip_is_unpacked_into_the_source_release(self):
+        archive, boost_root, lib_dir = self.unpack()
+        self.assertEqual(archive.name, "boost_1_942_1-snapshot-bin-msvc-14.3-64.zip")
+        self.assertTrue((boost_root / "boost" / "version.hpp").is_file())
+        self.assertEqual(lib_dir.parent, boost_root)
+        self.assertIn(" ", str(boost_root))
+        # Nowhere near the build: four directories up from the packages is
+        # where the 1.93.0 path happened to land on the build machine.
+        self.assertNotIn(self.workspace.source, boost_root.parents)
+
+    def test_the_unpacked_packages_find_the_unpacked_headers(self):
+        _archive, boost_root, lib_dir = self.unpack()
+        configs = sorted(lib_dir.glob("cmake/*/*-config.cmake"))
+        self.assertTrue(configs)
+        for config_file in configs:
+            match = re.search(r'_BOOST_INCLUDEDIR "\$\{_BOOST_CMAKEDIR\}/'
+                              r'([^"]*)" ABSOLUTE', config_file.read_text())
+            include = (config_file.parent.parent / match.group(1)).resolve()
+            self.assertEqual(include, boost_root.resolve(), config_file)
+
+    def test_every_check_runs_against_the_unpacked_release(self):
+        archive, boost_root, lib_dir = self.unpack()
+        build_config = [c for c in self.trial
+                        if c.link == "shared"][0]
+        calls = {}
+
+        def recorder(name, result):
+            def record(*args, **kwargs):
+                calls[name] = (args, kwargs)
+                return result
+            return record
+
+        passed = {"ok": True, "detail": ""}
+        with mock.patch.object(verify.msvc, "prepare",
+                               return_value=mock.Mock()), \
+                mock.patch.object(verify.smoke, "check_compile_and_run",
+                                  recorder("compile", (
+                                      dict(passed, name="compile"),
+                                      dict(passed, name="run")))), \
+                mock.patch.object(verify.smoke, "check_python_extension",
+                                  recorder("python",
+                                           dict(passed, name="python"))), \
+                mock.patch.object(verify.cmake_smoke, "check_program",
+                                  recorder("cmake", (
+                                      dict(passed, name="cmake"),
+                                      dict(passed, name="cmake-run")))), \
+                mock.patch.object(verify.cmake_smoke, "check_python",
+                                  recorder("cmake-python",
+                                           dict(passed, name="cmake-python"))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            summary = verify.verify_configuration(
+                self.workspace, build_config, archive, boost_root, lib_dir)
+        self.assertTrue(summary["ok"])
+        self.assertEqual([c["name"] for c in summary["checks"]],
+                         list(verify.COLUMNS))
+        for name in ("compile", "python"):
+            kwargs = calls[name][1]
+            self.assertEqual(kwargs["include_dir"], boost_root)
+            self.assertEqual(kwargs["lib_dir"], lib_dir)
+        self.assertEqual(calls["cmake"][0][3], lib_dir)
+        written = verify.results_dir(self.workspace, build_config) / \
+            build_config.id / "verify.json"
+        self.assertEqual(json.loads(written.read_text())["archive"],
+                         archive.name)
+        self.assertIn("X", verify.verify_matrix([summary]))
+
+    def test_charconv_is_this_configurations_own_in_a_release(self):
+        # A stage directory holds one configuration; an unpacked release
+        # holds all six, and only one of the charconv files is the right one.
+        _archive, _boost_root, lib_dir = self.unpack()
+        for build_config in self.trial:
+            found, problems = smoke.extra_link_libraries(
+                lib_dir, ["charconv"], build_config)
+            self.assertEqual(problems, [])
+            expected = fixture.library_files(self.config, build_config,
+                                             "charconv")[0]
+            self.assertEqual(found[0].name, expected, build_config.id)
+
+    def test_the_vs_projects_can_be_pointed_at_a_release(self):
+        _archive, boost_root, lib_dir = self.unpack()
+        build_config = self.trial[1]
+        path = vsproj.write_props(self.workspace, build_config,
+                                  include_dir=boost_root, lib_dir=lib_dir)
+        self.addCleanup(path.unlink, missing_ok=True)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(str(boost_root).replace("/", "\\"), text)
+        self.assertIn(str(lib_dir).replace("/", "\\"), text)
+        self.assertIn(fixture.library_files(self.config, build_config,
+                                            "charconv")[0], text)
+
+
+class CMakeSmokeTests(unittest.TestCase):
+    """smoke/cmake/: the smoke programs built through Boost's CMake packages."""
+
+    def test_there_is_a_cmake_project_beside_each_vs_project(self):
+        config = load()
+        for name in (cmake_smoke.PROGRAM, cmake_smoke.PYTHON):
+            self.assertTrue(
+                (cmake_smoke.project_dir(config, name) / "CMakeLists.txt")
+                .is_file(), name)
+
+    def test_each_configuration_asks_for_exactly_its_own_variant(self):
+        config = load()
+        for build_config in config.matrix():
+            arguments = cmake_smoke.configure_arguments(
+                build_config, "src", "build",
+                Path("C:/b/lib64-msvc-14.3/cmake/Boost-1.93.0"))
+            options = dict(argument[2:].split("=", 1) for argument in arguments
+                           if argument.startswith("-D"))
+            debug = build_config.variant == "debug"
+            self.assertEqual(options["CMAKE_BUILD_TYPE"],
+                             "Debug" if debug else "Release")
+            self.assertEqual(options["Boost_USE_STATIC_LIBS"],
+                             "ON" if build_config.link == "static" else "OFF")
+            self.assertEqual(options["Boost_USE_STATIC_RUNTIME"],
+                             "ON" if build_config.runtime_link == "static"
+                             else "OFF")
+            self.assertEqual(options["Boost_USE_DEBUG_LIBS"],
+                             "ON" if debug else "OFF")
+            self.assertEqual(options["Boost_USE_RELEASE_LIBS"],
+                             "OFF" if debug else "ON")
+            self.assertEqual(options["Boost_DIR"],
+                             "C:/b/lib64-msvc-14.3/cmake/Boost-1.93.0")
+            self.assertEqual(options["BOOST_SMOKE_VERSION"], "1.93.0")
+
+    def test_python_is_the_interpreter_boost_python_was_built_for(self):
+        arguments = cmake_smoke.python_arguments(Path("D:/deps/Python314-64"))
+        self.assertIn("-DPython3_EXECUTABLE=D:/deps/Python314-64/python.exe",
+                      arguments)
+        self.assertIn("-DPython3_FIND_REGISTRY=NEVER", arguments)
+
+    def test_another_configurations_files_are_noticed(self):
+        config = load()
+        build_config = [c for c in config.matrix()
+                        if c.id == "msvc-14.3-64-release-static-static"][0]
+        output = "\n".join([
+            "--   [x] libboost_atomic-vc143-mt-s-x64-1_93.lib",
+            "--   [ ] libboost_atomic-vc143-mt-x64-1_93.lib",
+            "--   [x] libboost_thread-vc143-mt-x64-1_93.lib",
+        ])
+        picked = cmake_smoke.selected_libraries(output)
+        self.assertEqual(picked, ["libboost_atomic-vc143-mt-s-x64-1_93.lib",
+                                  "libboost_thread-vc143-mt-x64-1_93.lib"])
+        self.assertEqual(cmake_smoke.foreign_libraries(build_config, picked),
+                         ["libboost_thread-vc143-mt-x64-1_93.lib"])
+
+    def run_program_check(self, returncodes, output=b""):
+        config = load()
+        build_config = [c for c in config.matrix()
+                        if c.id == "msvc-14.3-64-release-shared-shared"][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            lib_dir = Path(tmp) / "lib64-msvc-14.3"
+            (lib_dir / "cmake" / "Boost-1.93.0").mkdir(parents=True)
+            (lib_dir / "cmake" / "Boost-1.93.0" / "BoostConfig.cmake").touch()
+            toolchain = mock.Mock(env={}, cl=Path("cl.exe"),
+                                  info={"vs_path": tmp})
+            completed = [mock.Mock(returncode=code, stdout=output)
+                         for code in returncodes]
+            with mock.patch.object(cmake_smoke, "find_cmake",
+                                   return_value=Path("cmake")), \
+                    mock.patch.object(cmake_smoke.subprocess, "run",
+                                      side_effect=completed) as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                results = cmake_smoke.check_program(
+                    config, build_config, toolchain, lib_dir,
+                    Path(tmp) / "work", Path(tmp) / "logs")
+                commands = [call.args[0] for call in run.call_args_list]
+                log_text = (Path(tmp) / "logs" / "cmake.log").read_text()
+        return results, commands, log_text
+
+    def test_a_passing_program_is_configured_built_and_run(self):
+        output = b"--   [x] boost_json-vc143-mt-x64-1_93.lib\n"
+        (built, ran), commands, log_text = self.run_program_check(
+            [0, 0, 0, 0], output)
+        self.assertTrue(built["ok"], built)
+        self.assertEqual(built["libraries"],
+                         ["boost_json-vc143-mt-x64-1_93.lib"])
+        self.assertTrue(ran["ok"])
+        self.assertEqual([command[1] for command in commands],
+                         ["--version", "-S", "--build", "--output-on-failure"])
+        self.assertIn("NMake Makefiles", commands[1])
+        self.assertIn("-DCMAKE_CXX_COMPILER=cl.exe", commands[1])
+        # One log holds every step, configure command line included.
+        self.assertIn("-DBoost_USE_STATIC_LIBS=OFF", log_text)
+        self.assertIn("--output-on-failure", log_text)
+
+    def test_a_failed_find_package_is_reported_as_such(self):
+        (built, ran), _commands, _log = self.run_program_check([0, 1])
+        self.assertFalse(built["ok"])
+        self.assertIn("find_package(Boost) failed", built["detail"])
+        self.assertIsNone(ran)
+
+    def test_a_program_that_fails_is_a_run_failure(self):
+        (built, ran), _commands, _log = self.run_program_check([0, 0, 0, 8])
+        self.assertTrue(built["ok"])
+        self.assertFalse(ran["ok"])
 
 
 if __name__ == "__main__":

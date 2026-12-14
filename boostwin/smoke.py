@@ -14,6 +14,11 @@ include/lib paths (via the .props boostwin.vsproj writes) are still correct:
 
 The third check in a configuration's ``test.json``, inventory, is not here:
 it never touches a compiler, so it lives in :mod:`boostwin.inventory`.
+
+Both checks also run against the release archives, unpacked the way a user
+unpacks them, from :mod:`boostwin.verify` -- alongside their CMake
+counterparts in :mod:`boostwin.cmake_smoke`, which need a release's layout
+and so cannot run against a stage directory.
 """
 import json
 import re
@@ -55,19 +60,47 @@ def classify_autolink(lib_dir, names):
     return sorted(set(boost)), sorted(set(system)), problems
 
 
-def extra_link_libraries(lib_dir, stems):
+def _for_configuration(paths, build_config):
+    """The library files among ``paths`` that are ``build_config``'s variant.
+
+    A stage directory only holds one configuration, but an unpacked release
+    holds all six of a compiler and architecture.  The variant's own spelling
+    -- ``lib`` for a static library, none for an import library -- comes
+    first, then the other, which is what a static-only library is in a
+    shared build.
+    """
+    want = (inventory.expected_toolset_tag(build_config),
+            inventory.expected_option_tags(build_config),
+            inventory.expected_arch_tag(build_config))
+    matching = []
+    for path in paths:
+        parsed = inventory.parse_library_name(path.name)
+        if parsed and (parsed["toolset_tag"], parsed["option_tags"],
+                       parsed["arch_tag"]) == want:
+            matching.append((parsed["static_prefix"], path))
+    static = build_config.link == "static"
+    return ([path for prefix, path in matching if prefix == static]
+            + [path for prefix, path in matching if prefix != static])
+
+
+def extra_link_libraries(lib_dir, stems, build_config=None):
     """Locate the staged file for each library that must be named explicitly.
 
     A few Boost libraries call into another without auto-linking it -- most
     notably Boost.JSON, whose compiled code calls boost::charconv::to_chars
     while only including charconv's detail config, which carries no autolink
     block.  A shared build hides this inside the DLL; a static one does not.
+
+    Given ``build_config``, only that configuration's files count, which is
+    what lets this work on a directory holding several.
     """
     lib_dir = Path(lib_dir)
     resolved = []
     problems = []
     for stem in stems:
         matches = sorted(lib_dir.glob("*boost_{}-*.lib".format(stem)))
+        if build_config is not None:
+            matches = _for_configuration(matches, build_config)
         if matches:
             resolved.append(matches[0])
         else:
@@ -98,7 +131,8 @@ def missing_link_libraries(output):
 _POST_BUILD_FAILED = re.compile(r"\bMSB3073\b")
 
 
-def _msbuild(workspace, build_config, toolchain, vcxproj, log_name):
+def _msbuild(workspace, build_config, toolchain, vcxproj, log_name,
+             log_dir=None):
     """Run msbuild against ``vcxproj`` for this configuration.
 
     Verbosity is left at the default (normal) rather than turned down:
@@ -110,7 +144,7 @@ def _msbuild(workspace, build_config, toolchain, vcxproj, log_name):
     configuration = vsproj.configuration_name(build_config)
     platform = vsproj.platform_name(build_config)
 
-    work = workspace.work(build_config) / "smoke"
+    work = Path(log_dir) if log_dir else workspace.work(build_config) / "smoke"
     work.mkdir(parents=True, exist_ok=True)
     # Always Rebuild: the project's IntDir is shared by every link and
     # runtime-link combination of a variant, and an incremental build that
@@ -138,7 +172,8 @@ def _msbuild(workspace, build_config, toolchain, vcxproj, log_name):
     return output, completed.returncode
 
 
-def check_compile_and_run(workspace, build_config, toolchain):
+def check_compile_and_run(workspace, build_config, toolchain,
+                          include_dir=None, lib_dir=None, log_dir=None):
     """Build and run the smoke program through the checked-in VS project.
 
     Both happen inside one msbuild invocation: BoostSmoke.vcxproj runs the
@@ -148,6 +183,10 @@ def check_compile_and_run(workspace, build_config, toolchain):
     that library naming and this build variant agree; it is compiled with
     BOOST_LIB_DIAGNOSTIC, so msbuild's own captured output can be scanned
     for every name the compiler asked for.
+
+    The headers and libraries are the source tree and this configuration's
+    stage directory unless ``include_dir`` and ``lib_dir`` say otherwise,
+    which is how ``boostwin verify`` points it at an unpacked release.
 
     Returns ``(compile_result, run_result)``; ``run_result`` is ``None``
     when the build never got far enough to run anything.
@@ -159,9 +198,9 @@ def check_compile_and_run(workspace, build_config, toolchain):
                           "msvc-{}; add one under smoke/vs/".format(
                               build_config.toolset.name)}, None
 
-    lib_dir = workspace.stage_lib(build_config)
+    lib_dir = Path(lib_dir) if lib_dir else workspace.stage_lib(build_config)
     extra, extra_problems = extra_link_libraries(
-        lib_dir, config.smoke.extra_link_libs)
+        lib_dir, config.smoke.extra_link_libs, build_config)
     if extra_problems:
         for problem in extra_problems:
             log("  link: " + problem)
@@ -170,10 +209,12 @@ def check_compile_and_run(workspace, build_config, toolchain):
                           "missing",
                 "problems": extra_problems}, None
 
-    vsproj.write_props(workspace, build_config)
+    vsproj.write_props(workspace, build_config, include_dir=include_dir,
+                       lib_dir=lib_dir)
     output, returncode = _msbuild(
         workspace, build_config, toolchain,
-        vsproj.vcxproj_path(config, build_config.toolset), "compile.log")
+        vsproj.vcxproj_path(config, build_config.toolset), "compile.log",
+        log_dir=log_dir)
 
     requested = sorted(set(AUTOLINK_LINE.findall(output)))
     post_build_failed = bool(_POST_BUILD_FAILED.search(output))
@@ -252,14 +293,16 @@ def python_extension_applies(config, build_config):
             and build_config.runtime_link == "shared")
 
 
-def check_python_extension(workspace, build_config, toolchain):
+def check_python_extension(workspace, build_config, toolchain,
+                           include_dir=None, lib_dir=None, log_dir=None):
     """Build and import the Boost.Python extension via the checked-in project.
 
     Both happen inside one msbuild invocation: BoostSmokePython.vcxproj's
     post-build step imports the module with the matching interpreter and
     exercises it, which is the only way to tell that boost_python was
     actually built against the right interpreter -- a library that merely
-    exists in the staged directory can still be unusable.
+    exists in the staged directory can still be unusable.  ``include_dir``,
+    ``lib_dir`` and ``log_dir`` are as for :func:`check_compile_and_run`.
     """
     config = workspace.config
     python_root = workspace.python_root(build_config.arch)
@@ -273,11 +316,12 @@ def check_python_extension(workspace, build_config, toolchain):
                           "msvc-{}; add one under smoke/vs/".format(
                               build_config.toolset.name)}
 
-    vsproj.write_props(workspace, build_config)
+    vsproj.write_props(workspace, build_config, include_dir=include_dir,
+                       lib_dir=lib_dir)
     output, returncode = _msbuild(
         workspace, build_config, toolchain,
         vsproj.python_vcxproj_path(config, build_config.toolset),
-        "python-compile.log")
+        "python-compile.log", log_dir=log_dir)
     if returncode == 0:
         return {"name": "python", "ok": True,
                 "detail": "built and imported successfully"}

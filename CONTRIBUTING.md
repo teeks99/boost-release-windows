@@ -31,6 +31,7 @@ src/boost_1_93_0/     the Boost source, with b2 built in it
 work/<short id>/      bin.v2, user-config.jam, the MSVC setup script
 stage/<config id>/    libNN-msvc-X.Y plus meta/ (logs, toolchain, test results)
 out/                  the release archives
+verify/msvc-X.Y-NN/   one zip unpacked into the source release, and the results
 ```
 
 Only the work tree uses the short id, and it spells the variant the way b2
@@ -300,8 +301,10 @@ Run per configuration, against the libraries that configuration just staged:
 4.  **python** — `BoostSmokePython.vcxproj` builds a Boost.Python extension
     module, and its own post-build step imports it with the matching
     interpreter and exercises it -- again inside one `msbuild` invocation,
-    the same way. Only for release / shared / shared, since the dependency
-    Python packages carry no debug binaries. [smoke/python_ext_test.py](smoke/python_ext_test.py)
+    the same way. Only for shared / shared. Debug works too, even though the
+    dependency Python packages carry no debug binaries: Boost.Python's
+    `wrap_python.hpp` hides `_DEBUG` from `Python.h`, so a debug module
+    links the release import library. [smoke/python_ext_test.py](smoke/python_ext_test.py)
     hands the staged directory to `os.add_dll_directory` itself, because
     Python 3.8 and later do not use `PATH` to resolve an extension module's
     DLLs -- which is what a user of these binaries has to do too.
@@ -315,13 +318,90 @@ static-runtime builds, and Coroutine's and Fiber's from arm64, out of the
 warnings -- while anything nobody declared still shows up.
 
 
+### Checking the archives
+
+Everything above runs on a configuration's stage directory, before anything
+is packaged. `package` then merges six stage directories per compiler and
+architecture into the Boost source tree and archives the result, and
+[boostwin/audit.py](boostwin/audit.py) checks what came out, without a
+compiler, before `result_matrix.txt` is written:
+
+*   every file in each zip and in the `.7z` is the file it was made from --
+    name, size and CRC -- with nothing missing and nothing extra. The `.7z`,
+    which nothing else ever unpacks, has to pass `7z t` as well.
+*   the CMake package files that every configuration stages its own copy of
+    have to agree, apart from the stage directory b2 writes into each one:
+    the archives hold whichever copy was merged last. Libraries staged by
+    two configurations are not compared. Their name is their variant, and
+    Boost's static-only libraries are staged by both the shared and the
+    static build of one, two copies that differ only in timestamps.
+*   every CMake package in every archive is resolved against the archive's
+    own layout. `_BOOST_INCLUDEDIR` has to be the directory the library
+    directory is in: the top of a zip, which goes into the top of the source
+    release, or `boost_1_93_0/` in the `.7z`, which has to hold
+    `boost/version.hpp`. `_BOOST_LIBDIR` and `_BOOST_DLLDIR` have to be the
+    library directory, and every library a package names has to be in the
+    archive. This is what would have caught
+    [the 1.93.0 packages](#where-the-cmake-packages-look-for-the-headers),
+    and it catches the next path b2 writes that only exists on the build
+    machine.
+
+Each archive gets a row at the bottom of `result_matrix.txt`, with any
+problems listed under it. `package` writes everything either way, then exits
+non-zero if an archive failed; in CI that fails the run, and `release.yaml`
+will not publish it.
+
+
+### Smoke testing the archives
+
+`boostwin verify` runs the smoke tests against the archives themselves, the
+way someone who downloads them would use them. For each compiler and
+architecture it unpacks the Boost source release the build started from into
+`<build root>/verify/msvc-<toolset>-<arch>/unpacked by a user/` -- a path with
+a space in it, and nowhere near the build -- unpacks that compiler's zip into
+its top directory as [README.md](README.md) says to, and then, for each
+configuration in the zip:
+
+*   **compile**, **run** and **python** — the Visual Studio projects below,
+    with their `.props` pointing at the unpacked release instead of the stage
+    directory;
+*   **cmake** and **cmake-run** —
+    [smoke/cmake/BoostSmoke](smoke/cmake/BoostSmoke/CMakeLists.txt) builds
+    the same `smoke.cpp` through `find_package(Boost CONFIG)`, told nothing
+    but `Boost_DIR`. The headers, the libraries, the DLLs and the
+    dependencies between libraries (charconv for json, zlib and bzip2 for
+    iostreams) all come from the packages, and a shared build's DLLs are
+    copied from wherever the packages say they are. Then the program runs
+    under `ctest`;
+*   **cmake-python** —
+    [smoke/cmake/BoostSmokePython](smoke/cmake/BoostSmokePython/CMakeLists.txt)
+    builds the Boost.Python module the same way, through the `python314`
+    component, and imports it. Shared / shared only, like **python**.
+
+The CMake projects need a release's layout, with the library directory next
+to `boost/`, and a stage directory is not one, so `test` does not run them.
+They use the NMake Makefiles generator inside the configuration's own MSVC
+environment, so the compiler is exactly the one that built the libraries,
+chosen the same way. They ask the packages for exactly the configuration's
+variant: `Boost_USE_STATIC_LIBS`, `Boost_USE_STATIC_RUNTIME`,
+`Boost_USE_DEBUG_LIBS` and `Boost_USE_RELEASE_LIBS` are all set, and every
+library the packages pick (`Boost_VERBOSE` lists them) has to carry the
+configuration's tags. CMake is the copy Visual Studio ships, or failing that
+the one on `PATH`. The top of each `CMakeLists.txt` says how to build it by
+hand.
+
+The results go to `verify/msvc-<toolset>-<arch>/results/`: a `verify.json`
+and the logs for each configuration, and `verify_matrix.txt` for all of them.
+
+
 ### The Visual Studio projects
 
 [smoke/vs/](smoke/vs/) has a real `.sln` for every toolset in `build.toml` --
 `msvc-14.1/BoostSmoke.sln`, `msvc-14.2/...`, and so on -- each with a
 `BoostSmoke.vcxproj` (builds and runs [smoke/smoke.cpp](smoke/smoke.cpp)) and
 a `BoostSmokePython.vcxproj` (builds and imports
-[smoke/python_ext.cpp](smoke/python_ext.cpp)). `boostwin test` drives them
+[smoke/python_ext.cpp](smoke/python_ext.cpp)). `boostwin test` (and
+`boostwin verify`) drives them
 with `msbuild` for the **compile**/**run**/**python** checks above and reads
 the result out of msbuild's own output -- there is no separate `cl.exe` path,
 and boostwin never runs the built `.exe`/`.pyd` itself; the project's own
@@ -339,7 +419,8 @@ though: the projects do not know where a build staged its libraries. That
 comes from a `.props` file under each project's `generated/` folder, named
 after the `Configuration|Platform` it belongs to (e.g.
 `generated/Release-x64.props`), which `boostwin.vsproj.write_props` writes on
-every `boostwin test` run for whichever configuration it just tested. Opening
+every `boostwin test` or `verify` run for whichever configuration it just
+tested. Opening
 a project before that has happened once will build (and its post-build step
 will fail to run) with no Boost include or library path; build (or `test`)
 that configuration from the command line first, or hand-write a
@@ -351,7 +432,7 @@ that configuration from the command line first, or hand-write a
 GitHub Actions
 --------------
 
-[.github/workflows/build.yaml](.github/workflows/build.yaml) has four jobs:
+[.github/workflows/build.yaml](.github/workflows/build.yaml) has five jobs:
 
 *   **matrix** — runs the tests, then `boostwin matrix --github` to produce
     the job list. It runs on Linux and takes seconds, which is the point:
@@ -364,7 +445,13 @@ GitHub Actions
     configuration names: `runs-on` comes straight out of the matrix, which is
     how the arm64 jobs land on the Arm64 runner while the rest of msvc-14.5
     stays on the x64 one. Uploads `stage-<config id>`.
-*   **package** — downloads every stage artifact and assembles the release.
+*   **package** — downloads every stage artifact, assembles the release and
+    [checks the archives](#checking-the-archives).
+*   **verify** — one job per compiler and architecture, on the runner image
+    that built it: downloads the release the package job uploaded and
+    [smoke tests its zip](#smoke-testing-the-archives) with
+    `boostwin verify`. Uploads `verify-msvc-<toolset>-<arch>` with the
+    results and logs.
 
 Nothing about the matrix is written twice: the workflow reads the same
 `build.toml` that a local build does, through the same code, so CI and a

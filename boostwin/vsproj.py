@@ -123,7 +123,7 @@ _PROPS_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
 """
 
 
-def write_props(workspace, build_config):
+def write_props(workspace, build_config, include_dir=None, lib_dir=None):
     """Write the .props file this configuration's vcxproj imports.
 
     Supplies the include/library directories for Boost and (when the
@@ -131,6 +131,10 @@ def write_props(workspace, build_config):
     library Boost does not auto-link -- ``boost_charconv``, at the moment --
     since a vcxproj cannot glob for it the way
     :func:`boostwin.smoke.extra_link_libraries` does.
+
+    The Boost directories are the source tree and this configuration's
+    stage directory unless ``include_dir`` and ``lib_dir`` name others, such
+    as a release unpacked by ``boostwin verify``.
     """
     # Imported here, not at module level: boostwin.smoke imports this module
     # to drive msbuild, so a top level import the other way round would be
@@ -141,9 +145,11 @@ def write_props(workspace, build_config):
     path = props_path(config, build_config)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    include_dir = include_dir or workspace.source
+    lib_dir = lib_dir or workspace.stage_lib(build_config)
     entries = [
-        ("BoostIncludeDir", workspace.source),
-        ("BoostLibDir", workspace.stage_lib(build_config)),
+        ("BoostIncludeDir", include_dir),
+        ("BoostLibDir", lib_dir),
     ]
     python_root = workspace.python_root(build_config.arch)
     if python_root.is_dir():
@@ -152,7 +158,7 @@ def write_props(workspace, build_config):
         entries.append(("PythonExe", python_root / "python.exe"))
 
     extra, _problems = smoke_module.extra_link_libraries(
-        workspace.stage_lib(build_config), config.smoke.extra_link_libs)
+        lib_dir, config.smoke.extra_link_libs, build_config)
     if extra:
         entries.append(("BoostExtraLibs",
                         ";".join(_win_path(p) for p in extra)))

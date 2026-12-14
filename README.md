@@ -60,7 +60,7 @@ For `boost_1_93_0`:
 | `boost_1_93_0-bin-msvc-all.7z` | the whole tree: Boost's headers and every `libNN-msvc-X.Y` directory, every compiler and every architecture. A build of only part of the matrix spells out what is in it -- `...-bin-msvc-partial-14.3-64.7z` -- so it cannot be mistaken for a release. |
 | `boost_1_93_0-32bitlog.txt`, `-64bitlog.txt`, `-arm64bitlog.txt` | every configuration's b2 output for that architecture, concatenated. |
 | `DEPENDENCY_VERSIONS.txt` | generated from the compilers and dependencies the build actually used. |
-| `result_matrix.txt` | generated from the smoke test results. |
+| `result_matrix.txt` | generated from the smoke test results, with a row for every archive [checked against what went into it](CONTRIBUTING.md#checking-the-archives). |
 | `SHA256SUMS` | checksums for everything above. |
 
 The per-configuration zips hold binaries only. They are meant to sit beside the
@@ -132,18 +132,25 @@ Building on a local machine
 | `test` | smoke test one configuration |
 | `run` | `prepare` + `build` + `test` for one configuration |
 | `all` | every selected configuration, then `package` |
-| `package` | turn staged output into the release archives |
+| `package` | turn staged output into the release archives, and check them |
+| `verify` | smoke test the release archives, unpacked the way a user unpacks them, through the Visual Studio and the CMake smoke projects |
 | `clean` | remove build output |
 
 Every command takes the same filters — `--id`, `--toolset`, `--arch`,
-`--variant`, `--link`, `--runtime-link` — repeatable and combinable. The
-per-configuration commands need the filters to narrow down to exactly one.
+`--variant`, `--link`, `--runtime-link` — repeatable and combinable; `--id`
+also takes a comma separated list. The per-configuration commands need the
+filters to narrow down to exactly one.
 
 ```
 python -m boostwin all --toolset 14.3 --arch 64      # one compiler only
 python -m boostwin all --jobs 4 --b2-jobs 8          # 4 configs at a time
 python -m boostwin package --stages ./downloaded     # package artifacts from CI
+python -m boostwin verify --toolset 14.3 --arch 64   # smoke test that zip, unpacked
 ```
+
+`verify` needs the archives `package` wrote (in `out/`, or wherever
+`--archives` says) and the compilers they were built with, so give it the
+same filters as the build.
 
 ### Choosing the release
 
@@ -239,6 +246,7 @@ src/boost_1_93_0/     the Boost source, with b2 built in it
 work/<short id>/      bin.v2, user-config.jam, the MSVC setup script
 stage/<config id>/    libNN-msvc-X.Y plus meta/ (logs, toolchain, test results)
 out/                  the release archives
+verify/msvc-X.Y-NN/   one zip unpacked into the source release, and the results
 ```
 
 The work directories are named in a shorthand — `msvc-14.5-arm64-lib-sgd`
@@ -280,7 +288,14 @@ configs: msvc-14.5-arm64-release-static-static,msvc-14.5-arm64-debug-static-stat
 
 The release archives come out as a `<release name>-binaries` artifact on the
 **package** job; each configuration also uploads its own `stage-<config id>`,
-which is what you want when you are chasing one failure.
+which is what you want when you are chasing one failure. The package job
+checks every archive against what went into it, and fails if one does not
+match. Then a **verify** job per compiler and architecture unpacks that
+compiler's zip into the Boost source release and smoke tests it, through the
+Visual Studio projects and through `find_package(Boost)`, uploading its
+results as `verify-msvc-<toolset>-<arch>`. A failure in either fails the
+run, which [the release workflow](#as-a-github-release) then refuses to
+publish.
 
 Jobs do not fail the run when b2 reports errors — Boost does not always build
 cleanly everywhere, and the result matrix is part of the release. The smoke

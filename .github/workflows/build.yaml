@@ -3,7 +3,9 @@ name: Build Boost Windows binaries
 # One job per build configuration (toolset x architecture x variant x link),
 # so no single job comes close to the six hour runner limit.  The matrix is
 # generated from build.toml by `boostwin matrix`, which is the same code the
-# local build uses, so CI and a hand-run build cannot drift apart.
+# local build uses, so CI and a hand-run build cannot drift apart.  Once the
+# release is packaged, one verify job per compiler and architecture smoke
+# tests the archives themselves.
 
 on:
   # Uncomment either (or both) to build a specific commit automatically --
@@ -86,6 +88,7 @@ jobs:
       configs: ${{ steps.generate.outputs.configs }}
       count: ${{ steps.generate.outputs.count }}
       release_name: ${{ steps.generate.outputs.release_name }}
+      verify: ${{ steps.generate.outputs.verify }}
     steps:
       - uses: actions/checkout@v5
 
@@ -223,13 +226,67 @@ jobs:
           pattern: stage-*
           path: ${{ env.BOOSTWIN_BUILD_ROOT }}\stage
 
+      # Fails when an archive fails its checks against the tree it was made
+      # from, after writing everything: result_matrix.txt says what failed.
       - name: Package
         run: >
           python -m boostwin package --no-fetch --discard-stages
 
+      # Uploaded even then, so what failed can be looked at.  release.yaml
+      # will not publish it: the run has failed, and result_matrix.txt says
+      # FAIL.
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: ${{ needs.matrix.outputs.release_name }}-binaries
           path: ${{ env.BOOSTWIN_BUILD_ROOT }}\out
           retention-days: 30
           compression-level: 0
+
+  # The archives the package job wrote, used the way whoever downloads them
+  # uses them: each job unpacks the Boost source release and one compiler's
+  # zip into it, on the runner image with that compiler, then builds the
+  # smoke programs against it through the Visual Studio projects and
+  # through Boost's own CMake packages.  A failure fails the run, which
+  # release.yaml refuses to publish.
+  verify:
+    name: verify ${{ matrix.target.name }}
+    needs: [matrix, package]
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.matrix.outputs.verify) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Choose a build root
+        shell: pwsh
+        run: |
+          $root = if (Test-Path 'D:\') { 'D:\boostwin' } else { 'C:\boostwin' }
+          "BOOSTWIN_BUILD_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # The source release, which is where a zip's headers come from.
+      - uses: actions/download-artifact@v4
+        with:
+          name: downloads
+          path: ${{ env.BOOSTWIN_BUILD_ROOT }}\downloads
+
+      # The release exactly as the package job uploaded it.
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.matrix.outputs.release_name }}-binaries
+          path: ${{ env.BOOSTWIN_BUILD_ROOT }}\out
+
+      - name: Verify
+        run: python -m boostwin verify --no-fetch --id ${{ matrix.target.ids }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-${{ matrix.target.name }}
+          path: ${{ env.BOOSTWIN_BUILD_ROOT }}\verify\${{ matrix.target.name }}\results
+          retention-days: 7
+          if-no-files-found: warn

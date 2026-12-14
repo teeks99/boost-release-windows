@@ -229,7 +229,7 @@ jobs:
           | --- | --- |
           | \`$RELEASE_NAME-bin-msvc-<compiler>-<arch>.zip\` | One compiler and architecture: a \`libNN-msvc-X.Y\` directory of \`.lib\`, \`.dll\` and \`.pdb\` files. It goes beside the matching Boost source release, which is where the headers come from. |
           | \`$full_archive\` | Everything in one archive: Boost's headers and every library directory. |
-          | \`result_matrix.txt\` | The smoke test results for each configuration. |
+          | \`result_matrix.txt\` | The smoke test results for each configuration, and the checks on each archive. |
           | \`DEPENDENCY_VERSIONS.txt\` | The compilers and dependencies the build actually used. |
           | \`$RELEASE_NAME-<arch>bitlog.txt\` | The b2 output for every configuration of that architecture. |
           | \`SHA256SUMS\` | Checksums for everything above. |

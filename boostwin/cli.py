@@ -11,6 +11,7 @@ from pathlib import Path
 from . import build as build_module
 from . import config as config_module
 from . import msvc, package as package_module, paths, smoke, source
+from . import verify as verify_module
 from .util import (Timer, WINDOWS, fail, format_duration, format_size,
                    github_output, github_summary, log, rmtree)
 
@@ -35,7 +36,10 @@ def selected(workspace, args):
     """Apply the --toolset/--arch/... filters to the full matrix."""
     configs = workspace.config.matrix()
     if getattr(args, "id", None):
-        wanted = set(args.id)
+        # Repeatable, and each one may be a comma separated list, which is
+        # how CI hands a verify job its configurations.
+        wanted = {part.strip() for value in args.id
+                  for part in value.split(",") if part.strip()}
         configs = [c for c in configs if c.id in wanted]
         unknown = wanted - {c.id for c in configs}
         if unknown:
@@ -116,6 +120,9 @@ def cmd_matrix(workspace, args):
         github_output("configs", json.dumps(entries, separators=(",", ":")))
         github_output("count", str(len(entries)))
         github_output("release_name", workspace.config.release.release_name)
+        # One verify job per per-compiler zip the package job will write.
+        github_output("verify", json.dumps(verify_module.jobs(configs),
+                                           separators=(",", ":")))
     if args.json or args.github:
         print(json.dumps(entries, indent=2 if not args.github else None))
         return 0
@@ -244,15 +251,21 @@ def cmd_all(workspace, args):
         else:
             failures = _run_parallel(workspace, configs, args)
 
+    archives_ok = True
     if not args.no_package:
-        package_module.package(workspace)
+        archives_ok = _archives_ok(package_module.package(workspace))
 
     if failures:
         log("{} configuration(s) reported problems:".format(len(failures)))
         for name in failures:
             log("  " + name)
         return 1
-    return 0
+    return 0 if archives_ok else 1
+
+
+def _archives_ok(checked):
+    """Whether every archive passed :mod:`boostwin.audit`'s checks."""
+    return all(result["ok"] for result in checked)
 
 
 def _run_one_inprocess(workspace, build_config, args):
@@ -305,11 +318,37 @@ def cmd_package(workspace, args):
     if not args.no_fetch:
         source.fetch(workspace)
     source.prepare(workspace, do_bootstrap=False, with_deps=False)
-    package_module.package(workspace, stages_root=args.stages,
-                           per_config=not args.no_per_config,
-                           full=not args.no_full,
-                           checksums=not args.no_checksums,
-                           discard_stages=args.discard_stages)
+    checked = package_module.package(workspace, stages_root=args.stages,
+                                     per_config=not args.no_per_config,
+                                     full=not args.no_full,
+                                     checksums=not args.no_checksums,
+                                     discard_stages=args.discard_stages)
+    # Everything is still written: result_matrix.txt says what failed, and
+    # the archives are there to look at.
+    return 0 if _archives_ok(checked) else 1
+
+
+def cmd_verify(workspace, args):
+    """Smoke test the release archives, unpacked the way a user unpacks them."""
+    configs = selected(workspace, args)
+    if not workspace.config.smoke.enabled:
+        log("smoke tests are disabled in {}".format(workspace.config.path))
+        return 0
+    if not args.no_fetch:
+        source.fetch(workspace)
+    # Python for the Boost.Python checks, and the 7-Zip a .7z source release
+    # needs.  Not the source tree: verify unpacks its own copy.
+    source.extract_dependencies(workspace)
+    summaries = verify_module.verify(workspace, configs,
+                                     archives_dir=args.archives)
+    _summarise_verify(summaries)
+    failed = [summary["config"] for summary in summaries if not summary["ok"]]
+    if failed:
+        log("{} configuration(s) failed against the archives:".format(
+            len(failed)))
+        for name in failed:
+            log("  " + name)
+        return 1
     return 0
 
 
@@ -348,11 +387,33 @@ def _summarise_test(build_config, summary):
     github_summary("\n".join(rows) + "\n")
 
 
+def _summarise_verify(summaries):
+    if not summaries:
+        return
+    names = verify_module.COLUMNS
+    archives = sorted({summary["archive"] for summary in summaries})
+    rows = ["### {}, unpacked".format(", ".join(archives)), "",
+            "| configuration | " + " | ".join(names) + " |",
+            "| --- |" + " --- |" * len(names)]
+    for summary in summaries:
+        cells = []
+        for name in names:
+            cell = verify_module.mark(summary, name)
+            cells.append({"X": "pass", "FAIL": "**fail**"}.get(cell, cell))
+        rows.append("| {} | {} |".format(summary["config"], " | ".join(cells)))
+    problems = ["- {} {}: {}".format(summary["config"], check["name"],
+                                     check.get("detail", ""))
+                for summary in summaries for check in summary["checks"]
+                if not check["ok"]]
+    github_summary("\n".join(rows + [""] + problems) + "\n")
+
+
 # ------------------------------------------------------------ parsing ---
 def add_selection_arguments(parser, single):
     parser.add_argument("--id", action="append",
                         help="configuration id, e.g. "
-                             "msvc-14.3-64-release-static-shared")
+                             "msvc-14.3-64-release-static-shared; repeatable, "
+                             "or comma separated")
     parser.add_argument("--toolset", action="append",
                         help="limit to these toolsets, e.g. 14.3")
     parser.add_argument("--arch", action="append",
@@ -482,6 +543,16 @@ def build_parser():
                          help="delete the staged copies once they have been "
                               "merged, to save disk on a small runner")
     package.set_defaults(handler=cmd_package)
+
+    verify = commands.add_parser(
+        "verify", help="smoke test the release archives, unpacked the way "
+                       "a user unpacks them")
+    verify.add_argument("--archives", default=None,
+                        help="directory holding the release archives "
+                             "(default: <build root>/out)")
+    verify.add_argument("--no-fetch", action="store_true")
+    add_selection_arguments(verify, single=False)
+    verify.set_defaults(handler=cmd_verify)
 
     clean = commands.add_parser("clean", help="remove build output")
     clean.add_argument("--all", action="store_true",

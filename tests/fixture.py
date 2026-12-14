@@ -82,23 +82,42 @@ def cmake_config(library, library_type, version, cmake_dir, include_dir):
     return "\n".join(lines)
 
 
-def cmake_variant(library, file_name):
-    """The part of a ``-variant`` file that uses the include directory."""
-    return "\n".join([
+def cmake_variant(library, file_name, dll_name=None):
+    """The parts of a ``-variant`` file that use the directories.
+
+    A shared library is an import library in ``_BOOST_LIBDIR`` and a DLL in
+    ``_BOOST_DLLDIR``, the way b2 writes it.
+    """
+    lines = [
         "# Target file name: " + file_name,
         "",
         "if(NOT TARGET Boost::" + library + ")",
-        "  add_library(Boost::" + library + " STATIC IMPORTED)",
+        "  add_library(Boost::{} {} IMPORTED)".format(
+            library, "SHARED" if dll_name else "STATIC"),
         "",
         "  set_target_properties(Boost::" + library + " PROPERTIES",
         '    INTERFACE_INCLUDE_DIRECTORIES "${_BOOST_INCLUDEDIR}"',
         "  )",
         "endif()",
         "",
-        "set_property(TARGET Boost::" + library + " APPEND PROPERTY"
-        " IMPORTED_LOCATION_RELEASE \"${_BOOST_LIBDIR}/" + file_name + "\")",
-        "",
-    ])
+    ]
+    if dll_name:
+        lines += [
+            "set_target_properties(Boost::" + library + " PROPERTIES",
+            '  IMPORTED_IMPLIB_RELEASE "${_BOOST_LIBDIR}/' + file_name + '"',
+            "  )",
+            "",
+            "set_target_properties(Boost::" + library + " PROPERTIES",
+            '  IMPORTED_LOCATION_RELEASE "${_BOOST_DLLDIR}/' + dll_name + '"',
+            "  )",
+        ]
+    else:
+        lines += [
+            "set_target_properties(Boost::" + library + " PROPERTIES",
+            '  IMPORTED_LOCATION_RELEASE "${_BOOST_LIBDIR}/' + file_name + '"',
+            "  )",
+        ]
+    return "\n".join(lines + [""])
 
 
 def b2_stage_dirs(root, config, build_config):
@@ -132,14 +151,15 @@ def write_cmake_packages(root, config, build_config):
             cmake_config(library, library_type, version, cmake_dir,
                          include_dir))
         if library_type != "INTERFACE":
-            variant = "libboost_{}-variant-{}.cmake".format(
-                library, build_config.id)
+            # libboost_filesystem-variant-vc143-mt-gd-x64-1_93-shared.cmake
+            variant = "libboost_{}-variant-{}-{}.cmake".format(
+                library, file_tag(config, build_config), build_config.link)
             (package_dir / variant).write_text(cmake_variant(
-                library, "libboost_{}.lib".format(library)))
+                library, *library_files(config, build_config, library)))
 
 
-def staged_file_names(config, build_config):
-    """The file names a real build of this configuration would stage."""
+def file_tag(config, build_config):
+    """What b2 puts after the library name, e.g. ``vc143-mt-gd-x64-1_93``."""
     tags = [inventory.expected_toolset_tag(build_config)]
     tags += inventory.expected_option_tags(build_config)
     tags.append(inventory.expected_arch_tag(build_config))
@@ -148,15 +168,24 @@ def staged_file_names(config, build_config):
     if config.release.minor_version != "0":
         version.append(config.release.minor_version)
     tags.append("_".join(version))
-    tag = "-".join(tags)
+    return "-".join(tags)
 
+
+def library_files(config, build_config, library):
+    """``(library file, DLL or None)`` a build of this configuration stages."""
+    tag = file_tag(config, build_config)
+    if build_config.link == "shared" and library not in STATIC_ONLY:
+        return ("boost_{}-{}.lib".format(library, tag),
+                "boost_{}-{}.dll".format(library, tag))
+    return "libboost_{}-{}.lib".format(library, tag), None
+
+
+def staged_file_names(config, build_config):
+    """The file names a real build of this configuration would stage."""
     names = []
     for library in inventory.required_libraries(config, build_config):
-        if build_config.link == "shared" and library not in STATIC_ONLY:
-            names.append("boost_{}-{}.lib".format(library, tag))
-            names.append("boost_{}-{}.dll".format(library, tag))
-        else:
-            names.append("libboost_{}-{}.lib".format(library, tag))
+        names += [name for name in library_files(config, build_config, library)
+                  if name]
     return names
 
 

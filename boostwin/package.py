@@ -2,13 +2,15 @@
 
 This step never needs a compiler, so it runs on any machine: on a build VM it
 reads the ``stage`` directory the local builds wrote, and in CI it reads the
-directory the build jobs' artifacts were downloaded into.
+directory the build jobs' artifacts were downloaded into.  Once the archives
+are written, :mod:`boostwin.audit` checks them against what went into them.
 """
 import json
 import shutil
 import zipfile
 from pathlib import Path
 
+from . import audit
 from .util import (Timer, fail, format_size, log, merge_tree, rmtree, run,
                    sha256)
 
@@ -104,6 +106,14 @@ def full_archive_name(config, lib_dirs):
         return "{}-bin-msvc-all.7z".format(config.release.release_name)
     return "{}-bin-msvc-partial-{}-{}.7z".format(
         config.release.release_name, "-".join(toolsets), "-".join(archs))
+
+
+def zip_name(config, lib_dir):
+    """``lib64-msvc-14.3`` -> ``boost_1_93_0-bin-msvc-14.3-64.zip``."""
+    arch, _, toolset = lib_dir.partition("-msvc-")
+    arch = arch[len("lib"):]
+    return "{}-bin-msvc-{}-{}.zip".format(
+        config.release.release_name, toolset, arch)
 
 
 def missing_lib_dirs(config, lib_dirs):
@@ -286,18 +296,57 @@ def check_consistency(workspace, stages_root):
     return problems
 
 
-def result_matrix(workspace, stages_root):
-    """Regenerate result_matrix.txt from the smoke test results.
-
-    Every configuration in the matrix gets a row, built or not, and
-    .github/workflows/release.yaml refuses to publish a build with a ``?`` or
-    a ``FAIL`` in one.
-    """
-    config = workspace.config
+def load_results(stages_root):
+    """``(tests, builds)``: every recorded test.json and build.json, by id."""
     tests = {record.get("config"): record
              for record in load_json_meta(stages_root, "test.json")}
     builds = {record.get("config"): record
               for record in load_json_meta(stages_root, "build.json")}
+    return tests, builds
+
+
+def _archive_section(archives):
+    """The rows result_matrix.txt gives the archives :mod:`audit` checked."""
+    width = max(len("archive"), max(len(a["archive"]) for a in archives))
+    header = "{:<{w}} {:>7}  {:<6}".format("archive", "files", "check",
+                                          w=width)
+    lines = ["", header, "-" * len(header)]
+    for result in archives:
+        # The padding after FAIL matters: release.yaml looks for " FAIL ".
+        lines.append("{:<{w}} {:>7}  {:<6}".format(
+            result["archive"], result["files"],
+            "X" if result["ok"] else "FAIL", w=width))
+    lines += [
+        "",
+        "check      every file is the one it was made from (name, size and "
+        "CRC), the",
+        "           .7z unpacks, and every CMake package finds its headers, "
+        "libraries",
+        "           and DLLs inside the release; see boostwin/audit.py",
+        "",
+    ]
+    problems = [(result["archive"], problem) for result in archives
+                for problem in result["problems"]]
+    if problems:
+        lines.append("Problems found in the archives:")
+        lines += ["  {}: {}".format(name, problem)
+                  for name, problem in problems]
+        lines.append("")
+    return lines
+
+
+def result_matrix(workspace, stages_root=None, archives=(), results=None):
+    """Regenerate result_matrix.txt from the smoke test results.
+
+    Every configuration in the matrix gets a row, built or not, and so does
+    every archive in ``archives`` (:func:`boostwin.audit.check_archives`).
+    .github/workflows/release.yaml refuses to publish a build with a ``?`` or
+    a ``FAIL`` in either.  ``results`` is what :func:`load_results` read,
+    for when the stage directories are gone by the time this is written.
+    """
+    config = workspace.config
+    tests, builds = (results if results is not None
+                     else load_results(stages_root))
 
     header = "{:<10} {:<5} {:<8} {:<7} {:<13} {:<6} {:<10} {:<8} {:<4} {:<7}".format(
         "toolset", "arch", "variant", "link", "runtime-link", "build",
@@ -348,6 +397,8 @@ def result_matrix(workspace, stages_root):
         "('-' where that does not apply)",
         "",
     ]
+    if archives:
+        lines += _archive_section(archives)
     text = "\n".join(lines)
     (workspace.out / "result_matrix.txt").write_text(text, encoding="utf-8")
     return text
@@ -403,12 +454,17 @@ def write_checksums(workspace):
 
 def package(workspace, stages_root=None, per_config=True, full=True,
             checksums=True, discard_stages=False):
-    """Produce every release artifact from the staged build output."""
+    """Produce every release artifact from the staged build output.
+
+    Returns :func:`boostwin.audit.check_archives`' verdict on every archive
+    written, which result_matrix.txt also records.
+    """
     config = workspace.config
     stages_root = Path(stages_root) if stages_root else workspace.stages
     workspace.out.mkdir(parents=True, exist_ok=True)
 
     with Timer("package"):
+        conflicts = audit.merge_conflicts(find_stage_dirs(stages_root))
         lib_dirs = merge_into_source(workspace, stages_root)
         absent = missing_lib_dirs(config, lib_dirs)
         if absent:
@@ -419,7 +475,9 @@ def package(workspace, stages_root=None, per_config=True, full=True,
         write_dependency_versions(workspace, stages_root, lib_dirs)
         collect_logs(workspace, stages_root)
         check_consistency(workspace, stages_root)
-        print(result_matrix(workspace, stages_root))
+        # Read now: result_matrix.txt is written once the archives have
+        # been checked, and the stage directories may be gone by then.
+        results = load_results(stages_root)
 
         if discard_stages:
             # Everything worth keeping has been merged or summarised by now,
@@ -428,18 +486,22 @@ def package(workspace, stages_root=None, per_config=True, full=True,
             log("discarding staged copies under {}".format(stages_root))
             rmtree(stages_root)
 
+        archives = []
         if per_config:
             for name in lib_dirs:
-                # lib64-msvc-14.3 -> boost_1_93_0-bin-msvc-14.3-64.zip
-                arch, _, toolset = name.partition("-msvc-")
-                arch = arch[len("lib"):]
-                target = workspace.out / "{}-bin-msvc-{}-{}.zip".format(
-                    config.release.release_name, toolset, arch)
-                make_zip(workspace, workspace.source / name, target)
+                target = make_zip(workspace, workspace.source / name,
+                                  workspace.out / zip_name(config, name))
+                archives.append((target, workspace.source / name))
 
         if full:
-            make_7z(workspace, workspace.source,
-                    workspace.out / full_archive_name(config, lib_dirs))
+            target = make_7z(workspace, workspace.source,
+                             workspace.out / full_archive_name(config, lib_dirs))
+            if target is not None:
+                archives.append((target, workspace.source))
+
+        checked = audit.check_archives(archives, sevenzip=workspace.sevenzip,
+                                       conflicts=conflicts)
+        print(result_matrix(workspace, archives=checked, results=results))
 
         if checksums:
             write_checksums(workspace)
@@ -447,4 +509,8 @@ def package(workspace, stages_root=None, per_config=True, full=True,
     log("artifacts in {}".format(workspace.out))
     for path in sorted(workspace.out.iterdir()):
         log("  {:<55} {}".format(path.name, format_size(path.stat().st_size)))
-    return workspace.out
+    failed = [result["archive"] for result in checked if not result["ok"]]
+    if failed:
+        log("{} archive(s) failed their checks: {}".format(
+            len(failed), ", ".join(failed)))
+    return checked
