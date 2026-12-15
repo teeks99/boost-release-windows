@@ -16,6 +16,24 @@ STATIC_ONLY = ("exception", "test_exec_monitor")
 # CMake package b2 writes.
 CMAKE_PACKAGES = (("headers", "INTERFACE"), ("filesystem", "STATIC"))
 
+# A file every Boost source release has, in a directory whose name neither
+# cp1252 nor the OEM code page can hold: the 1.94.0 snapshot's .7z check
+# failed on it on Windows (see boostwin.audit.sevenzip_members).
+UTF8_SOURCE_FILE = "libs/wave/test/testwave/testfiles/utf8-test-ßµ™∃/file.hpp"
+
+
+def write_source_tree(top, version):
+    """The parts of a Boost source release anything here looks at."""
+    top = Path(top)
+    (top / "boost").mkdir(parents=True, exist_ok=True)
+    (top / "boost" / "version.hpp").write_text(
+        "#define BOOST_VERSION 1{}00\n".format(version))
+    (top / "Jamroot").write_text("# stub\n")
+    wave = top / UTF8_SOURCE_FILE
+    wave.parent.mkdir(parents=True, exist_ok=True)
+    wave.write_text("// Boost.Wave test input\n", encoding="utf-8")
+    return top
+
 
 def cmake_config(library, library_type, version, cmake_dir, include_dir):
     """``boost_<library>-config.cmake`` as boost-install.jam writes it.
@@ -194,11 +212,8 @@ def write(root, config, configs=None, ok=True):
     root = Path(root)
     configs = configs if configs is not None else config.matrix()
 
-    source = root / "src" / config.release.source_name
-    (source / "boost").mkdir(parents=True, exist_ok=True)
-    (source / "boost" / "version.hpp").write_text(
-        "#define BOOST_VERSION 1{}00\n".format(config.release.version))
-    (source / "Jamroot").write_text("# stub\n")
+    write_source_tree(root / "src" / config.release.source_name,
+                      config.release.version)
 
     for build_config in configs:
         stage = root / "stage" / build_config.id

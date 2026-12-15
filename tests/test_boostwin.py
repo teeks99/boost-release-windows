@@ -2,6 +2,7 @@
 
     python -m unittest discover -s tests
 """
+import argparse
 import contextlib
 import dataclasses
 import io
@@ -10,6 +11,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -18,7 +20,7 @@ from unittest import mock
 
 from boostwin import config as config_module
 from boostwin import (audit, cli, cmake_smoke, inventory, msvc, package,
-                      paths, smoke, verify, vsproj)
+                      paths, smoke, util, verify, vsproj)
 
 from . import fixture
 
@@ -1652,6 +1654,38 @@ class AuditTests(unittest.TestCase):
             "boost_1_93_0/boost/version.hpp": (31, 0x3610A686),
         })
 
+    def test_names_outside_ascii_survive_a_windows_7z_listing(self):
+        # 7-Zip on Windows writes to a pipe in the OEM code page unless told
+        # otherwise, which failed the 1.94.0 snapshot's .7z on Boost.Wave's
+        # utf8-test-ßµ™∃ directory.  This lists the way 7-Zip does there.
+        workspace = self.workspace()
+        tree = workspace.source
+        expected = audit.tree_files(tree)
+        self.assertIn(tree.name + "/" + fixture.UTF8_SOURCE_FILE, expected)
+        archive = self.root / "everything.7z"
+
+        def windows_7zip(command, **kwargs):
+            if command[1] == "t":
+                return subprocess.CompletedProcess(command, 0, b"")
+            lines = ["", "7-Zip (a) 22.01 (x64)", "",
+                     "Listing archive: " + str(archive), "", "--",
+                     "Path = " + str(archive), "Type = 7z", "", "----------"]
+            for name, path in sorted(expected.items()):
+                lines += ["Path = " + name.replace("/", "\\"),
+                          "Size = {}".format(path.stat().st_size),
+                          "Attributes = A",
+                          "CRC = {:08X}".format(audit.crc32(path)), ""]
+            code_page = "utf-8" if "-sccUTF-8" in command else "cp437"
+            return subprocess.CompletedProcess(
+                command, 0,
+                "\r\n".join(lines).encode(code_page, errors="replace"))
+
+        with mock.patch.object(audit.subprocess, "run",
+                               side_effect=windows_7zip):
+            result = audit.check_archive(archive, tree, sevenzip="7za.exe")
+        self.assertTrue(result["ok"], result["problems"])
+        self.assertEqual(result["files"], len(expected))
+
     def test_a_package_with_an_absolute_directory_is_caught(self):
         names = {"lib64-msvc-14.3/cmake/boost_x-1.93.0/boost_x-config.cmake"}
         text = 'set(_BOOST_INCLUDEDIR "D:/boostwin/src/boost_1_93_0")\n'
@@ -1730,13 +1764,38 @@ def source_release(workspace):
     release = workspace.config.release
     archive = workspace.downloads / release.source_file
     archive.parent.mkdir(parents=True, exist_ok=True)
-    top = Path(workspace.root) / "source-release" / release.source_archive_output
-    (top / "boost").mkdir(parents=True)
-    (top / "boost" / "version.hpp").write_text("#define BOOST_VERSION 0\n")
-    (top / "Jamroot").write_text("# stub\n")
+    top = fixture.write_source_tree(
+        Path(workspace.root) / "source-release" / release.source_archive_output,
+        release.version)
     with tarfile.open(archive, "w:bz2") as tar:
         tar.add(top, arcname=top.name)
     return archive
+
+
+class OutputTests(unittest.TestCase):
+    """What boostwin prints has to reach the log."""
+
+    def test_names_outside_cp1252_are_printed(self):
+        # Actions hands Python a pipe, and on Windows Python writes to a pipe
+        # in the ANSI code page, cp1252, which has no ∃: reporting
+        # Boost.Wave's directory once killed the package step.
+        name = "boost_1_94_0/" + fixture.UTF8_SOURCE_FILE
+        raw = io.BytesIO()
+        pipe = io.TextIOWrapper(raw, encoding="cp1252")
+
+        def handler(workspace, args):
+            util.log("    {} is missing".format(name))
+            return 0
+
+        parser = argparse.ArgumentParser()
+        parser.set_defaults(handler=handler)
+        with mock.patch.object(cli, "build_parser", return_value=parser), \
+                mock.patch.object(cli, "make_workspace", return_value=None), \
+                mock.patch.object(sys, "stdout", pipe), \
+                mock.patch.object(sys, "stderr", pipe):
+            self.assertEqual(cli.main([]), 0)
+            pipe.flush()
+        self.assertIn(name.encode("utf-8"), raw.getvalue())
 
 
 class VerifyTests(unittest.TestCase):

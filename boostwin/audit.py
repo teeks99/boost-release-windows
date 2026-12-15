@@ -125,7 +125,12 @@ def parse_sevenzip_listing(text):
 
 
 def sevenzip_members(sevenzip, path):
-    completed = subprocess.run([str(sevenzip), "l", "-slt", str(path)],
+    # -sccUTF-8: on Windows, 7-Zip writes to a pipe in the OEM code page --
+    # 437 on the runners -- unless told otherwise, and Boost.Wave's
+    # utf8-test-ßµ™∃/file.hpp comes back as utf8-test-\xe1\xe6??/file.hpp:
+    # one file missing from the archive, and another that is not on disk.
+    completed = subprocess.run([str(sevenzip), "l", "-slt", "-sccUTF-8",
+                                str(path)],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     text = completed.stdout.decode("utf-8", errors="replace")
     members = parse_sevenzip_listing(text) if completed.returncode == 0 else None
@@ -137,7 +142,8 @@ def sevenzip_members(sevenzip, path):
 
 def sevenzip_test(sevenzip, path):
     """Unpack the whole archive in memory and check every CRC: ``7z t``."""
-    completed = subprocess.run([str(sevenzip), "t", "-bso0", "-bsp0", str(path)],
+    completed = subprocess.run([str(sevenzip), "t", "-bso0", "-bsp0",
+                                "-sccUTF-8", str(path)],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if completed.returncode == 0:
         return None

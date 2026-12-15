@@ -16,6 +16,22 @@ from pathlib import Path
 WINDOWS = os.name == "nt"
 
 
+def write_utf8():
+    """Write stdout and stderr in UTF-8, whatever they are connected to.
+
+    Python writes to a pipe or a file in the ANSI code page, cp1252 on the
+    Windows runners, and raises on any character outside it.  Actions reads
+    a step's output as UTF-8, and Boost's own source tree has names cp1252
+    cannot hold: libs/wave/test/testwave/testfiles/utf8-test-ßµ™∃/.  When the
+    1.94.0 snapshot's .7z check had that directory to report, the report
+    killed the package step instead.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def log(message):
     """Print a timestamped line and flush, so CI logs interleave correctly."""
     stamp = datetime.datetime.now().strftime("%H:%M:%S")

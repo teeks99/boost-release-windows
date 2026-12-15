@@ -13,7 +13,7 @@ from . import config as config_module
 from . import msvc, package as package_module, paths, smoke, source
 from . import verify as verify_module
 from .util import (Timer, WINDOWS, fail, format_duration, format_size,
-                   github_output, github_summary, log, rmtree)
+                   github_output, github_summary, log, rmtree, write_utf8)
 
 
 # ----------------------------------------------------------- plumbing ---
@@ -565,6 +565,7 @@ def build_parser():
 
 
 def main(argv=None):
+    write_utf8()
     if sys.version_info < (3, 11):
         print("boostwin needs Python 3.11 or newer (it reads build.toml with "
               "tomllib); this is {}.{}".format(*sys.version_info[:2]),
