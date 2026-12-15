@@ -92,6 +92,24 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # Shown at the top of the run's page, so what a run was asked to build
+      # (and what that came to once build.toml filled in the blanks) can be
+      # seen without digging through the logs.
+      - name: Record the inputs
+        env:
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: |
+          {
+            echo "## Inputs (${GITHUB_EVENT_NAME})"
+            echo '```json'
+            echo "$INPUTS_JSON"
+            echo '```'
+            echo "## Resolved build settings"
+            echo '```'
+            python3 -m boostwin info
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       # Cheap, and it catches a broken build.toml before 48 Windows runners
       # start up.
       - name: Run the tests
@@ -121,7 +139,6 @@ jobs:
           add_filter --arch "$ARCHS"
           add_filter --variant "$VARIANTS"
 
-          python3 -m boostwin info
           python3 -m boostwin matrix --github "${filters[@]}"
 
   downloads:

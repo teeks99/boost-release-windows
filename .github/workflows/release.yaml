@@ -57,6 +57,19 @@ jobs:
       run:
         shell: bash
     steps:
+      # Shown at the top of the run's page.  First, so it is there even when
+      # the run is refused.
+      - name: Record the inputs
+        env:
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: |
+          {
+            echo "## Inputs"
+            echo '```json'
+            echo "$INPUTS_JSON"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       # Everything that can be refused without the binaries is refused here,
       # before a 3 GB download.
       - name: Check the run and work out the release
@@ -171,6 +184,21 @@ jobs:
             echo "INCOMPLETE=$incomplete"
             echo "WINDOWS_BUILD=$windows_build"
           } >>"$GITHUB_ENV"
+
+          {
+            echo "## Resolved release"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Build run | [$run_id]($(field .html_url)) |"
+            echo "| Commit | \`$commit\` |"
+            echo "| Artifact | \`$artifact\` |"
+            echo "| Release name | \`$release_name\` |"
+            echo "| Tag | \`$tag\` |"
+            echo "| Title | $title |"
+            echo "| Pre-release | $prerelease |"
+            echo "| Incomplete | $incomplete |"
+            echo "| Windows build | ${windows_build:-1} |"
+          } >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/download-artifact@v4
         with:
