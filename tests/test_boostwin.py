@@ -600,6 +600,329 @@ class B2CommandTests(unittest.TestCase):
             self.assertIn("--without-mpi", command, build_config.id)
 
 
+# What b2 prints, abridged, building msvc-14.3-64-debug-shared-shared with
+# one file that does not compile: its configuration, the actions it runs,
+# the compiler's complaint, its verdict on that file and on the library that
+# needed it, and its counts.  A second pass prints the same configuration,
+# and then has only what failed to try again.
+B2_WORK = "D:\\boostwin\\work\\msvc-14.3-64-dll-gd\\bin.v2\\"
+B2_LOG_DIR = B2_WORK + "libs\\log\\build\\5f0e2a"
+B2_CONFIGURATION = [
+    "notice: [msvc-cfg] msvc-14.3 detected, command: 'cl.exe'",
+    "Performing configuration checks",
+    "",
+    "    - default address-model    : 64-bit (cached)",
+    "...patience...",
+    "...found 4210 targets...",
+]
+B2_COMPILE_FAILS = [
+    "compile-c-c++ " + B2_LOG_DIR + "\\dump.obj",
+    "dump.cpp",
+    "libs\\log\\src\\dump.cpp(42): error C2065: 'x': undeclared identifier",
+    "",
+    '    call "D:\\boostwin\\work\\msvc-14.3-64-dll-gd\\setup-msvc.bat" >nul',
+    'cl "libs\\log\\src\\dump.cpp" -Fo"' + B2_LOG_DIR + '\\dump.obj"',
+    "",
+    "...failed compile-c-c++ " + B2_LOG_DIR + "\\dump.obj...",
+    "...skipped <p" + B2_LOG_DIR + ">boost_log-vc143-mt-gd-x64-1_942_1.dll "
+    "for lack of <p" + B2_LOG_DIR + ">dump.obj...",
+]
+B2_FIRST_PASS = B2_CONFIGURATION + [
+    "...updating 814 targets...",
+    "compile-c-c++ " + B2_WORK + "libs\\filesystem\\build\\9c41d7\\path.obj",
+    "path.cpp",
+] + B2_COMPILE_FAILS + [
+    "...failed updating 1 target...",
+    "...skipped 1 target...",
+    "...updated 812 targets...",
+]
+B2_SECOND_PASS_FAILS = B2_CONFIGURATION + [
+    "...updating 2 targets...",
+] + B2_COMPILE_FAILS + [
+    "...failed updating 1 target...",
+    "...skipped 1 target...",
+]
+B2_SECOND_PASS_BUILDS = B2_CONFIGURATION + [
+    "...updating 2 targets...",
+    "compile-c-c++ " + B2_LOG_DIR + "\\dump.obj",
+    "dump.cpp",
+    "msvc.link.dll " + B2_LOG_DIR + "\\boost_log-vc143-mt-gd-x64-1_942_1.dll",
+    "...updated 2 targets...",
+]
+# b2 giving up before it builds anything, as it does over a broken toolset.
+B2_STOPS = B2_CONFIGURATION[:1] + [
+    "error: msvc initialization: parameter 'version' inconsistent",
+    "error: no value was specified in earlier initialization",
+    "error: an explicit value is specified now",
+]
+# How the failure above is recorded and reported.
+B2_DUMP_FAILED = "compile-c-c++ libs\\log\\build\\5f0e2a\\dump.obj"
+
+
+def b2_text(lines):
+    return "\n".join(lines) + "\n"
+
+
+class SecondPassTests(unittest.TestCase):
+    """b2 run a second time when it fails, as the hand-run builds did.
+
+    b2 only builds what is out of date, so a second run tries just what
+    failed: it builds it when the failure was a one-off, and otherwise says
+    the same thing again with nothing else around it.  b2 never runs here:
+    ``run`` is replaced with a stand-in that writes what it would have.
+    """
+
+    ID = "msvc-14.3-64-debug-shared-shared"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.config = load_fake_release()
+        self.build_config, = [c for c in self.config.matrix()
+                              if c.id == self.ID]
+        self.workspace = paths.Workspace(self.tmp / "root",
+                                         self.config).ensure_layout()
+        fixture.write_source_tree(self.workspace.source,
+                                  self.config.release.version)
+        self.workspace.b2.write_text("")  # build() only checks it is there
+        # The matrix job runs these tests under Actions, where a stray
+        # annotation or summary would land on its run.
+        environment = mock.patch.dict(os.environ, {
+            "GITHUB_ACTIONS": "", "GITHUB_STEP_SUMMARY": ""})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.calls = []
+        self.output = ""
+
+    def b2(self, *passes):
+        """Stand in for b2: ``(exit code, output lines, libraries staged)``
+        for each time it is run, in order."""
+        build_dir = self.workspace.build_dir(self.build_config)
+        stage = self.workspace.stage_lib(self.build_config)
+
+        def run(command, cwd=None, env=None, log_file=None, check=True,
+                quiet=False):
+            code, lines, libraries = passes[len(self.calls)]
+            self.calls.append({"command": list(command),
+                               "log": Path(log_file),
+                               "intermediates": build_dir.exists()})
+            build_dir.mkdir(parents=True, exist_ok=True)
+            with open(log_file, "a", encoding="utf-8") as handle:
+                handle.write(b2_text(lines))
+            for library in libraries:
+                for name in fixture.library_files(self.config,
+                                                  self.build_config, library):
+                    if name:
+                        (stage / name).write_text("x" * 128)
+            return code
+
+        patch = mock.patch.object(cli.build_module, "run", side_effect=run)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def build(self, under_actions=False, **kwargs):
+        output = io.StringIO()
+        environment = {"GITHUB_ACTIONS": "true" if under_actions else ""}
+        try:
+            with mock.patch.dict(os.environ, environment), \
+                    contextlib.redirect_stdout(output):
+                return cli.build_module.build(
+                    self.workspace, self.build_config, toolchain=None,
+                    **kwargs)
+        finally:
+            self.output = output.getvalue()
+
+    def annotation(self):
+        """``(command, message lines)`` of the one annotation printed."""
+        printed = [line for line in self.output.splitlines()
+                   if line.startswith("::")]
+        self.assertEqual(len(printed), 1, printed)
+        _, command, message = printed[0].split("::", 2)
+        return command, message.split("%0A")
+
+    def write_log(self, lines, newline="\n"):
+        log_file = self.tmp / "b2.log"
+        log_file.write_bytes((newline.join(lines) + newline).encode("utf-8"))
+        return log_file
+
+    def test_a_build_that_succeeds_runs_b2_once(self):
+        self.b2((0, B2_CONFIGURATION + ["...updating 814 targets...",
+                                        "...updated 814 targets..."],
+                 ["filesystem", "log"]))
+        result = self.build(under_actions=True)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIsNone(result["second_pass"])
+        self.assertEqual(result["failed"], [])
+        self.assertFalse(
+            self.workspace.second_pass_log(self.build_config).exists())
+        self.assertNotIn("::", self.output)
+
+    def test_a_failure_runs_the_same_b2_again_before_cleaning_up(self):
+        self.b2((1, B2_FIRST_PASS, ["filesystem"]),
+                (0, B2_SECOND_PASS_BUILDS, ["log"]))
+        result = self.build()
+        first, second = self.calls
+        self.assertEqual(second["command"], first["command"])
+        self.assertEqual(first["log"],
+                         self.workspace.build_log(self.build_config))
+        self.assertEqual(second["log"],
+                         self.workspace.second_pass_log(self.build_config))
+        # What the first pass built is what lets the second try only what
+        # failed, so the intermediates go only once both have run.
+        self.assertTrue(second["intermediates"])
+        self.assertFalse(
+            self.workspace.build_dir(self.build_config).exists())
+
+        self.assertEqual(result["b2_exit_code"], 1)
+        self.assertEqual(result["failed"], [B2_DUMP_FAILED])
+        self.assertEqual(result["second_pass"]["b2_exit_code"], 0)
+        self.assertEqual(result["second_pass"]["failed"], [])
+        # Counted after both passes: the second one staged Boost.Log.
+        self.assertEqual(result["staged_files"], 4)
+        recorded = self.workspace.meta(self.build_config) / "build.json"
+        self.assertEqual(json.loads(recorded.read_text()), result)
+
+    def test_what_fails_twice_is_a_warning_on_the_run(self):
+        self.b2((1, B2_FIRST_PASS, ["filesystem"]),
+                (1, B2_SECOND_PASS_FAILS, []))
+        result = self.build(under_actions=True)  # and the step carries on
+        self.assertEqual(result["second_pass"]["failed"], [B2_DUMP_FAILED])
+        command, message = self.annotation()
+        self.assertEqual(command, "warning title=b2 failed for " + self.ID)
+        self.assertEqual(message[1:3], ["Still failing:", B2_DUMP_FAILED])
+
+    def test_a_one_off_failure_is_a_notice_on_the_run(self):
+        self.b2((1, B2_FIRST_PASS, ["filesystem"]),
+                (0, B2_SECOND_PASS_BUILDS, ["log"]))
+        self.build(under_actions=True)
+        command, message = self.annotation()
+        self.assertEqual(command, "notice title=b2 failed once for " + self.ID)
+        self.assertEqual(message[1:3],
+                         ["Failed the first time:", B2_DUMP_FAILED])
+
+    def test_away_from_actions_a_failure_is_only_logged(self):
+        self.b2((1, B2_FIRST_PASS, ["filesystem"]),
+                (1, B2_SECOND_PASS_FAILS, []))
+        self.build()
+        self.assertNotIn("::", self.output)
+        self.assertIn("warning: b2 exited with 1, and with 1 on a second "
+                      "pass", self.output)
+
+    def test_an_annotation_lists_ten_failures_and_counts_the_rest(self):
+        failures = ["...failed compile-c-c++ {}\\f{}.obj...".format(
+            B2_LOG_DIR, number) for number in range(12)]
+        output = (B2_CONFIGURATION + ["...updating 12 targets..."]
+                  + failures + ["...failed updating 12 targets..."])
+        self.b2((1, output, ["filesystem"]), (1, output, []))
+        self.build(under_actions=True)
+        _, message = self.annotation()
+        self.assertIn("compile-c-c++ libs\\log\\build\\5f0e2a\\f9.obj", message)
+        self.assertNotIn("compile-c-c++ libs\\log\\build\\5f0e2a\\f10.obj",
+                         message)
+        self.assertIn("...and 2 more", message)
+
+    def test_strict_still_fails_but_after_the_second_pass(self):
+        self.b2((1, B2_FIRST_PASS, ["filesystem"]),
+                (0, B2_SECOND_PASS_BUILDS, ["log"]))
+        with self.assertRaises(SystemExit):
+            self.build(strict=True)
+        self.assertEqual(len(self.calls), 2)
+        recorded = self.workspace.meta(self.build_config) / "build.json"
+        self.assertEqual(
+            json.loads(recorded.read_text())["second_pass"]["b2_exit_code"], 0)
+
+    def test_b2_that_builds_nothing_still_gets_a_second_pass(self):
+        # A broken toolset, say.  Nothing is staged, so the step fails, and
+        # the annotation and the second pass's log are there to say why.
+        self.b2((1, B2_STOPS, []), (1, B2_STOPS, []))
+        with self.assertRaises(SystemExit) as raised:
+            self.build(under_actions=True)
+        self.assertIn("nothing was staged", str(raised.exception))
+        self.assertEqual(len(self.calls), 2)
+        command, _ = self.annotation()
+        self.assertTrue(command.startswith("warning "), command)
+
+    def test_failed_actions_are_read_from_a_windows_log(self):
+        # run() copies b2's \r\n into a file that translates the \n again,
+        # so on Windows a line can end in \r\r\n.
+        link = ("...failed msvc.link.dll {0}\\boost_log.dll "
+                "{0}\\boost_log.lib...".format(B2_LOG_DIR))
+        log_file = self.write_log(B2_FIRST_PASS + [link], newline="\r\r\n")
+        self.assertEqual(cli.build_module.failed_actions(log_file), [
+            B2_DUMP_FAILED,
+            "msvc.link.dll libs\\log\\build\\5f0e2a\\boost_log.dll "
+            "libs\\log\\build\\5f0e2a\\boost_log.lib",
+        ])
+
+    def test_a_path_is_cut_short_only_below_bin_v2(self):
+        # b2 is given posix paths, so it may print them that way too.  A
+        # copy into the stage directory is not under bin.v2 at all.
+        staged = "D:\\boostwin\\stage\\lib\\boost_log-vc143-mt-gd-x64-1_942_1.dll"
+        log_file = self.write_log([
+            "...failed compile-c-c++ {}/dump.obj...".format(
+                B2_LOG_DIR.replace("\\", "/")),
+            "...failed common.copy {}...".format(staged),
+        ])
+        self.assertEqual(cli.build_module.failed_actions(log_file), [
+            B2_DUMP_FAILED.replace("\\", "/"),
+            "common.copy " + staged,
+        ])
+
+    def test_the_excerpt_starts_where_b2_starts_building(self):
+        log_file = self.write_log(B2_SECOND_PASS_FAILS, newline="\r\r\n")
+        text, left_out = cli.build_module.second_pass_excerpt(log_file)
+        self.assertEqual(text.splitlines(),
+                         B2_SECOND_PASS_FAILS[len(B2_CONFIGURATION):])
+        self.assertEqual(left_out, 0)
+
+    def test_a_long_excerpt_is_cut_and_says_by_how_much(self):
+        log_file = self.write_log(B2_SECOND_PASS_FAILS)
+        building = B2_SECOND_PASS_FAILS[len(B2_CONFIGURATION):]
+        text, left_out = cli.build_module.second_pass_excerpt(
+            log_file, max_lines=3)
+        self.assertEqual(text.splitlines(), building[:3])
+        self.assertEqual(left_out, len(building) - 3)
+        text, left_out = cli.build_module.second_pass_excerpt(
+            log_file, max_chars=len(building[0]) + 1)
+        self.assertEqual(text, building[0])
+        self.assertEqual(left_out, len(building) - 1)
+
+    def test_when_b2_builds_nothing_the_excerpt_is_the_end(self):
+        log_file = self.write_log(B2_STOPS)
+        text, left_out = cli.build_module.second_pass_excerpt(
+            log_file, max_lines=2)
+        self.assertEqual(text.splitlines(), B2_STOPS[-2:])
+        self.assertEqual(left_out, len(B2_STOPS) - 2)
+
+    def summarise(self, result):
+        summary = self.tmp / "summary.md"
+        with mock.patch.dict(os.environ,
+                             {"GITHUB_STEP_SUMMARY": str(summary)}):
+            cli._summarise_build(self.workspace, self.build_config, result)
+        return summary.read_text(encoding="utf-8")
+
+    def test_the_job_summary_has_what_the_second_pass_could_not_build(self):
+        self.b2((1, B2_FIRST_PASS, ["filesystem"]),
+                (1, B2_SECOND_PASS_FAILS, []))
+        text = self.summarise(self.build())
+        self.assertIn("- b2 exit code: `1`", text)
+        self.assertIn("- second pass: exit code `1`, 1 action still failing",
+                      text)
+        self.assertIn("<details>", text)
+        self.assertIn("error C2065", text)
+        # From where b2 starts building: its configuration is no help.
+        self.assertNotIn("Performing configuration checks", text)
+
+    def test_the_job_summary_of_a_one_off_failure_says_it_recovered(self):
+        self.b2((1, B2_FIRST_PASS, ["filesystem"]),
+                (0, B2_SECOND_PASS_BUILDS, ["log"]))
+        text = self.summarise(self.build())
+        self.assertIn("- second pass: exit code `0`, built what the first "
+                      "pass could not", text)
+        self.assertNotIn("<details>", text)
+
+
 def run_cli(*argv):
     """Run a boostwin command against this repo's build.toml, capturing output."""
     buffer = io.StringIO()
@@ -1374,6 +1697,53 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(len(never_ran),
                          len(self.config.matrix()) - len(release_only))
 
+    def test_result_matrix_tells_a_retry_from_a_failure(self):
+        # b2 failing, and a second pass building what it missed, leaves
+        # nothing missing; failing both times is the 'warn' it always was.
+        # release.yaml refuses neither: a library that went missing fails
+        # the inventory check, and that it does refuse.
+        retried, failed = self.config.matrix()[:2]
+        for build_config, second in ((retried, 0), (failed, 1)):
+            path = self.workspace.meta(build_config) / "build.json"
+            record = json.loads(path.read_text())
+            record.update(b2_exit_code=1, failed=[B2_DUMP_FAILED],
+                          second_pass={"b2_exit_code": second,
+                                       "failed": [B2_DUMP_FAILED] * second,
+                                       "seconds": 60.0})
+            path.write_text(json.dumps(record))
+        package.package(self.workspace, per_config=False, full=False,
+                        checksums=False)
+        text = (self.workspace.out / "result_matrix.txt").read_text()
+        marks = {}
+        for build_config in self.config.matrix():
+            row = ["msvc-" + build_config.toolset.name, build_config.arch.key,
+                   build_config.variant, build_config.link,
+                   build_config.runtime_link]
+            for line in text.splitlines():
+                if line.split()[:5] == row:
+                    marks[build_config.id] = line.split()[5]
+        self.assertEqual(len(marks), len(self.config.matrix()))
+        self.assertEqual(marks.pop(retried.id), "retry")
+        self.assertEqual(marks.pop(failed.id), "warn")
+        self.assertEqual(set(marks.values()), {"X"})
+        self.assertIsNone(RELEASE_REFUSES.search(text))
+
+    def test_the_bitlog_has_a_second_pass_after_its_first(self):
+        build_config = [c for c in self.config.matrix()
+                        if c.arch.key == "64"][0]
+        self.workspace.second_pass_log(build_config).write_text(
+            b2_text(B2_SECOND_PASS_FAILS))
+        package.package(self.workspace, per_config=False, full=False,
+                        checksums=False)
+        text = (self.workspace.out /
+                "boost_1_942_1-snapshot-64bitlog.txt").read_text()
+        first = text.index("b2 output for " + build_config.id)
+        second = text.index("=== {}, second pass ===".format(build_config.id))
+        # Straight after it, before the next configuration's.
+        self.assertEqual(text.index("=== ", first), second)
+        self.assertIn("error C2065", text[second:])
+        self.assertEqual(text.count(", second pass ==="), 1)
+
     def test_stage_directories_are_found_in_the_ci_layout(self):
         # actions/download-artifact puts each artifact in its own directory.
         ci_root = self.root / "downloaded"
@@ -1796,6 +2166,22 @@ class OutputTests(unittest.TestCase):
             self.assertEqual(cli.main([]), 0)
             pipe.flush()
         self.assertIn(name.encode("utf-8"), raw.getvalue())
+
+    def test_annotations_are_escaped_and_only_printed_under_actions(self):
+        # A newline would end the command, and in a property, so would a
+        # colon or a comma.
+        printed = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                contextlib.redirect_stdout(printed):
+            self.assertTrue(util.github_annotation(
+                "warning", "100% of it: done\nnot", title="b2: x, y"))
+        self.assertEqual(printed.getvalue(), "::warning title=b2%3A x%2C y"
+                                             "::100%25 of it: done%0Anot\n")
+        printed = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": ""}), \
+                contextlib.redirect_stdout(printed):
+            self.assertFalse(util.github_annotation("warning", "x"))
+        self.assertEqual(printed.getvalue(), "")
 
 
 class VerifyTests(unittest.TestCase):

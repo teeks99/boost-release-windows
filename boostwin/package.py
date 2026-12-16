@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 from . import audit
+from .paths import SECOND_PASS_LOG
 from .util import (Timer, fail, format_size, log, merge_tree, rmtree, run,
                    sha256)
 
@@ -214,6 +215,13 @@ def collect_logs(workspace, stages_root):
                 out.write("\n{}\n=== {} ===\n{}\n".format(
                     "=" * 78, config_id, "=" * 78))
                 out.write(path.read_text(encoding="utf-8", errors="replace"))
+                # Only there when b2 failed: what it made of a second try.
+                second = path.with_name(SECOND_PASS_LOG)
+                if second.exists():
+                    out.write("\n{}\n=== {}, second pass ===\n{}\n".format(
+                        "=" * 78, config_id, "=" * 78))
+                    out.write(second.read_text(encoding="utf-8",
+                                               errors="replace"))
         log("wrote {} ({})".format(target.name,
                                    format_size(target.stat().st_size)))
         written.append(target)
@@ -366,10 +374,15 @@ def result_matrix(workspace, stages_root=None, archives=(), results=None):
                     return "X" if check.get("ok") else "FAIL"
             return "-"
 
+        second_pass = (build_record or {}).get("second_pass") or {}
         if build_record is None:
             build_mark = "?"
+        elif build_record.get("b2_exit_code") == 0:
+            build_mark = "X"
+        elif second_pass.get("b2_exit_code") == 0:
+            build_mark = "retry"
         else:
-            build_mark = "X" if build_record.get("b2_exit_code") == 0 else "warn"
+            build_mark = "warn"
 
         lines.append(
             "{:<10} {:<5} {:<8} {:<7} {:<13} {:<6} {:<10} {:<8} {:<4} {:<7}".format(
@@ -386,8 +399,9 @@ def result_matrix(workspace, stages_root=None, archives=(), results=None):
 
     lines += [
         "",
-        "build      b2 finished with exit code 0 ('warn' means some targets "
-        "failed; see the build log)",
+        "build      b2 finished with exit code 0 ('retry' means only on a "
+        "second pass, which tries just what failed; 'warn' means some "
+        "targets failed both times -- see the build log)",
         "inventory  every staged file is named for this configuration and no "
         "required library is missing",
         "compile    the smoke program compiled and every auto-linked name "

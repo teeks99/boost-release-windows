@@ -5,6 +5,10 @@ from pathlib import Path
 
 from .util import WINDOWS, find_sevenzip
 
+# b2 run a second time after it failed, beside the first run's build.log.
+# Named here because `package` finds it in downloaded artifacts by name.
+SECOND_PASS_LOG = "build-second-pass.log"
+
 
 def default_build_root(config):
     """Pick a build root: env var, then build.toml, then a sensible guess."""
@@ -81,6 +85,9 @@ class Workspace(object):
 
     def build_log(self, build_config):
         return self.meta(build_config) / "build.log"
+
+    def second_pass_log(self, build_config):
+        return self.meta(build_config) / SECOND_PASS_LOG
 
     def stage(self, build_config):
         return self.stages / build_config.id

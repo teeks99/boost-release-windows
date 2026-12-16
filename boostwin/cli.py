@@ -369,12 +369,45 @@ def cmd_clean(workspace, args):
 
 # --------------------------------------------------------- reporting ---
 def _summarise_build(workspace, build_config, result):
-    github_summary("### {}\n\n- b2 exit code: `{}`\n- staged: {} files, {}\n"
-                   "- build time: {}\n".format(
-                       build_config.id, result["b2_exit_code"],
-                       result["staged_files"],
-                       format_size(result["staged_bytes"]),
-                       format_duration(result["seconds"])))
+    lines = ["### " + build_config.id, "",
+             "- b2 exit code: `{}`".format(result["b2_exit_code"])]
+    seconds = result["seconds"]
+    second = result.get("second_pass")
+    if second:
+        seconds += second["seconds"]
+        if second["b2_exit_code"] == 0:
+            outcome = "built what the first pass could not"
+        elif second["failed"]:
+            outcome = "{} still failing".format(
+                _count(len(second["failed"]), "action"))
+        else:
+            outcome = "still failing"
+        lines.append("- second pass: exit code `{}`, {}".format(
+            second["b2_exit_code"], outcome))
+    lines += ["- staged: {} files, {}".format(
+                  result["staged_files"], format_size(result["staged_bytes"])),
+              "- build time: {}".format(format_duration(seconds))]
+
+    # The errors-only log: all a second pass builds is what failed.
+    second_log = workspace.second_pass_log(build_config)
+    if second and second["b2_exit_code"] != 0 and second_log.exists():
+        excerpt, left_out = build_module.second_pass_excerpt(second_log)
+        fence = "```"
+        while fence in excerpt:
+            fence += "`"
+        lines += ["", "<details><summary>What the second pass could not "
+                  "build</summary>", "", fence + "text", excerpt, fence]
+        if left_out:
+            lines += ["", "{} more in `meta/{}`, in the `stage-{}` "
+                      "artifact.".format(_count(left_out, "line"),
+                                         paths.SECOND_PASS_LOG,
+                                         build_config.id)]
+        lines += ["", "</details>"]
+    github_summary("\n".join(lines) + "\n")
+
+
+def _count(number, noun):
+    return "{} {}{}".format(number, noun, "" if number == 1 else "s")
 
 
 def _summarise_test(build_config, summary):
@@ -498,7 +531,8 @@ def build_parser():
     build.add_argument("--b2-jobs", type=int, default=None,
                        help="parallel b2 jobs (default: one per cpu)")
     build.add_argument("--strict", action="store_true",
-                       help="fail if b2 reports any error")
+                       help="fail if b2 reports any error, even one a "
+                            "second pass then gets past")
     build.add_argument("--keep-intermediate", action="store_true",
                        help="keep bin.v2 after the build")
     add_selection_arguments(build, single=True)

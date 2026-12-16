@@ -256,6 +256,47 @@ with `[build].keep_intermediate` on; where the libraries are staged is
 named explicitly with `--stage-libdir` and does not change.
 
 
+When b2 fails
+-------------
+
+b2 does not stop at a target it cannot build. It builds everything that
+does not need it, skips what does, and exits 1 at the end, so a failure
+leaves a stage directory with something missing rather than an empty one --
+the `LNK1104` [above](#why-the-intermediate-paths-are-hashed) is what that
+looks like. `boostwin build` does not fail on that exit code (`--strict`
+makes it), because whether what is missing matters is for the smoke tests
+to say: **inventory** fails the configuration when a required library is
+not there. The one failure it stops on is nothing staged at all.
+
+What it does instead is run b2 a second time, with the same command, before
+anything is cleaned up. b2 only builds what is out of date, so the second
+pass tries exactly what failed and what was skipped for lack of it. When the
+failure was a one-off, that builds it, and nothing is missing. When it was
+not, the same errors come out again with nothing else around them, in
+`meta/build-second-pass.log`. It is what the hand-run builds always did --
+build, then run the same b2 again into the log that got published -- except
+that it only happens when there is something to try again.
+
+Either way it is reported, and nothing fails because of it:
+
+*   **an annotation** on the run's page names the configuration and lists
+    what failed: a warning when it failed twice, a notice when the second
+    pass built it;
+*   **the job summary** gives both exit codes and, when the second pass
+    failed, its output from where b2 starts building;
+*   **`result_matrix.txt`** marks the build column `warn` when it failed
+    twice and `retry` when the second pass built it. `release.yaml` refuses
+    neither: a library that went missing fails **inventory**, and that it
+    does refuse;
+*   **the `-<arch>bitlog.txt`** in the release has the second pass straight
+    after that configuration's first.
+
+A failure that only costs a library `[smoke].required_libs` does not name --
+one Boost added since the list was last brought up to date, say -- turns
+nothing red. The annotation is where that shows, and the
+[cross-check](#the-smoke-tests) between configurations if others built it.
+
+
 The smoke tests
 ---------------
 

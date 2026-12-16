@@ -228,3 +228,27 @@ def github_summary(markdown):
     with open(target, "a", encoding="utf-8") as handle:
         handle.write(markdown.rstrip() + "\n")
     return True
+
+
+def github_annotation(level, message, title=None):
+    """Raise a ``notice``, ``warning`` or ``error`` on the Actions run.
+
+    The run's page lists it against the job it came from, which a line in a
+    log of tens of thousands never is.  Actions reads it from the step's
+    output, so it is printed whole and at the start of a line -- not through
+    :func:`log`, whose timestamp would hide it -- and only under Actions.
+    It fails nothing: that is still the step's exit code.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return False
+
+    def data(text):
+        return (text.replace("%", "%25").replace("\r", "%0D")
+                .replace("\n", "%0A"))
+
+    def prop(text):
+        return data(text).replace(":", "%3A").replace(",", "%2C")
+
+    properties = " title=" + prop(title) if title else ""
+    print("::{}{}::{}".format(level, properties, data(message)), flush=True)
+    return True

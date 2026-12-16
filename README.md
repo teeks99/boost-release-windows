@@ -58,7 +58,7 @@ For `boost_1_93_0`:
 | --- | --- |
 | `boost_1_93_0-bin-msvc-14.3-64.zip` | one `lib64-msvc-14.3` directory: the `.lib`, `.dll` and `.pdb` files for that compiler and architecture, plus `DEPENDENCY_VERSIONS.txt`. One zip per compiler/architecture, `...-14.5-arm64.zip` included. |
 | `boost_1_93_0-bin-msvc-all.7z` | the whole tree: Boost's headers and every `libNN-msvc-X.Y` directory, every compiler and every architecture. A build of only part of the matrix spells out what is in it -- `...-bin-msvc-partial-14.3-64.7z` -- so it cannot be mistaken for a release. |
-| `boost_1_93_0-32bitlog.txt`, `-64bitlog.txt`, `-arm64bitlog.txt` | every configuration's b2 output for that architecture, concatenated. |
+| `boost_1_93_0-32bitlog.txt`, `-64bitlog.txt`, `-arm64bitlog.txt` | every configuration's b2 output for that architecture, concatenated, with [a second pass](CONTRIBUTING.md#when-b2-fails) after any configuration b2 failed. |
 | `DEPENDENCY_VERSIONS.txt` | generated from the compilers and dependencies the build actually used. |
 | `result_matrix.txt` | generated from the smoke test results, with a row for every archive [checked against what went into it](CONTRIBUTING.md#checking-the-archives). |
 | `SHA256SUMS` | checksums for everything above. |
@@ -257,7 +257,9 @@ Everything else uses the configuration id you see in `matrix`.
 A build that finds a problem says so through the smoke tests rather than
 through b2's exit code; `result_matrix.txt` is the summary, and
 [the smoke tests](CONTRIBUTING.md#the-smoke-tests) says what each column
-means.
+means. When b2 does fail, it is run a second time, which tries again just
+what failed, and what still fails is reported -- in CI, as an annotation on
+the run. [When b2 fails](CONTRIBUTING.md#when-b2-fails) has the details.
 
 
 Building in GitHub Actions
